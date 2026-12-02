@@ -17,8 +17,8 @@ It correlates live security data against the packages actually installed on this
 
 | Source | What it tells you |
 |---|---|
-| **Arch Security Tracker** | Advisories for your installed packages — only those with a version *below* the fixed version, or with no fix released yet. Stale/"past vulnerable" entries that no longer apply are silently excluded. |
-| **CISA KEV** | Every vulnerability the U.S. government's CISA knows is being actively exploited in the wild, updated as new entries are added. Cross-checked against your installed packages with a fuzzy vendor/product match. |
+| **Arch Security Tracker** | Advisories for your installed packages — only those with a version *below* the fixed version, or with no fix released yet. Open entries where your version is newer than the last one Arch recorded as affected are listed as **unconfirmed**: shown, but never counted in the badge or notified. |
+| **CISA KEV** | Every vulnerability the U.S. government's CISA knows is being actively exploited in the wild, updated as new entries are added. Marked as installed when the product name matches a whole installed package name. This checks the name only, not the version. |
 | **NVD (recent)** | Recently published High/Critical CVEs from the National Vulnerability Database's REST API. |
 | **GHSA (recent)** | Recent High/Critical GitHub Security Advisories, merged into the Recent tab alongside NVD (deduplicated by CVE) — often lands days before NVD enriches the matching CVE, and is the canonical source for ecosystem/Actions advisories that never get a CVE at all. |
 | **EPSS** | Exploit-probability scores enriching every CVE-bearing row, so you can tell "technically vulnerable" from "actually likely to be exploited." |
@@ -47,7 +47,7 @@ The **Dev** tab scans whichever of pip, npm, cargo, and Go are actually
 present on this machine — each is independently optional, nothing errors if
 you don't have all four — and queries [OSV.dev](https://osv.dev) for each
 globally-installed package (`pip list`, `npm ls -g`, `cargo install --list`,
-and the module info embedded in binaries under `~/go/bin`). This is
+and the module info embedded in binaries under `~/go/bin`). Node and Python installed through mise are scanned too. This is
 deliberately scoped to *global* installs only, not arbitrary project
 directories, so it needs zero configuration and stays fast. Note this is a
 genuinely separate coverage area from the rest of the panel: OSV.dev has no
@@ -96,16 +96,30 @@ already on screen, just packaged for pasting elsewhere.
 
 ## Kernel reboot check
 
-If [`needrestart`](https://github.com/liske/needrestart) is installed, a
-**KERNEL** status pill and a banner ("Kernel updated since last boot —
-reboot to actually run it") appear whenever a `pacman -Syu` has installed a
-newer kernel than the one currently running. Deliberately scoped to just
-the kernel — not full service/process restart detection — since checking
-which *services* need restarting requires root to enumerate other
-processes' open files, and a bar widget silently invoking `sudo` would be
-a real overreach; checking the kernel doesn't need elevated privileges and
-is still the single most common "you should probably reboot" signal.
-Skipped gracefully (pill reads `n/a`) if `needrestart` isn't installed.
+A **KERNEL** label and a banner tell you when the kernel you are running has
+been updated and needs a reboot. This needs no extra program. If `needrestart`
+is installed, it is used instead. Other installed kernels are ignored.
+
+## Patched items clear themselves
+
+Unconfirmed Arch warnings are checked against cve.org, Debian (through OSV.dev)
+and NVD. A warning disappears only when a source names a fixed version for
+every CVE in it and you have that version or newer. The INSTALLED tag on an
+exploited bug clears the same way. Both are rechecked shortly after pacman runs.
+
+## AUR, restart and firmware checks
+
+- **AUR:** compares your foreign packages with Arch's list of AUR packages
+  tampered with in 2026. The list is downloaded whole, so your package names
+  stay on your computer. A match is a name match: check the install date. The
+  list covers known incidents only, so no match does not prove a package safe.
+- **Restart:** lists your own programs still using a library that an update
+  replaced. It uses no admin rights, so system programs are not covered.
+- **Firmware:** lists updates found by `fwupd`, and installs nothing. It shows
+  **stale** when fwupd's own list is over 14 days old and can't be refreshed
+  without a password.
+
+A **?** on the shield means a check failed, so the result is incomplete.
 
 ## Containers tab (Trivy image scan)
 
@@ -236,6 +250,13 @@ completely clean uninstall.
 - `vercmp` (from `pacman`) handles Arch's epoch and pkgrel conventions correctly.
 - The panel renders rows sorted by severity (highest first) in the System and Dev tabs, by date added (newest first) in the Exploited/Recent/Alerts tabs, and alphabetically (AUR and Flatpak entries mixed together) in the Foreign tab.
 
+## When a check fails
+
+If the Arch, KEV, NVD, GHSA, NCSC-NL or OSV check can't reach its source, saved data
+less than 24 hours old is shown and marked **stale**. With no recent saved data,
+the source shows **error** and the summary says it was not checked. A dev scan
+that missed some packages shows **partial**.
+
 ## Settings
 
 Open the Omarchy settings UI and configure these under the **Cyber Sentry** section:
@@ -258,7 +279,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Notify on KEV | on | Desktop notification when a new KEV entry is added |
 | Notify on NVD | off | Desktop notification on new High/Critical NVD CVEs |
 | Notify on alerts | off | Desktop notification on new vendor advisories |
-| Cooldown (minutes) | 60 | Minimum time before re-notifying about the same item |
+| Cooldown (minutes) | 60 | An item notifies once; it only re-notifies if it drops out of the feed for at least this long and then returns |
 | Max list rows | 50 | Rows per tab (scroll if more) |
 | Show badge | on | Show the red affected-count badge on the bar icon |
 | Include KEV in badge | off | Whether the badge count also includes KEV entries |
@@ -300,7 +321,6 @@ Notification history is persisted at `~/.local/state/omarchy/settings/cyber-sent
 - Optional, for the Dev tab: `pip`, `npm`, `cargo`, and/or `go` — each is
   independently optional; the Dev tab just scans whichever are present
 - Optional, for the Foreign tab: `flatpak` — skipped gracefully if absent
-- Optional, for the kernel reboot check: `needrestart` — skipped gracefully if absent
 - Optional, for the Containers tab: [`trivy`](https://github.com/aquasecurity/trivy) plus Docker or Podman — skipped gracefully if either is absent
 
 ## Testing

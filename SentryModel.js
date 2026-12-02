@@ -47,7 +47,7 @@ function filterByThreshold(rows, threshold) {
 }
 
 function affectedCount(archParsed, threshold) {
-  var list = archParsed && archParsed.advisories ? archParsed.advisories : []
+  var list = objectList(archParsed, "advisories")
   return filterByThreshold(list, threshold).length
 }
 
@@ -123,6 +123,8 @@ function archRow(a) {
     packages: String(a.packages || ""),
     fixed: String(a.fixed || ""),
     unfixed: a.unfixed === true,
+    unconfirmed: a.unconfirmed === true,
+    lastAffected: String(a.lastAffected || ""),
     cves: Array.isArray(a.cves) ? a.cves : [],
     date: String(a.date || ""),
     reference: String(a.reference || ""),
@@ -227,7 +229,7 @@ function osvRow(o) {
     packages: String(o.package || ""),
     fixed: "",
     unfixed: false,
-    cves: (o.aliases && o.aliases.length > 0) ? o.aliases : [],
+    cves: Array.isArray(o.aliases) ? o.aliases.filter(function(c) { return typeof c === "string" }) : [],
     date: "",
     reference: "",
     ecosystem: String(o.ecosystem || ""),
@@ -278,21 +280,30 @@ function alertRow(a) {
 
 // --- Build combined rows ---------------------------------------------------
 
+// The real objects in parsed[key]; anything else in a feed is ignored.
+function objectList(parsed, key) {
+  var list = parsed ? parsed[key] : null
+  if (!Array.isArray(list)) return []
+  return list.filter(function(x) { return x !== null && typeof x === "object" && !Array.isArray(x) })
+}
+
 function buildRows(archParsed, kevParsed, nvdParsed, alertsParsed, osvParsed, ghsaParsed, trivyParsed) {
   var rows = []
-  var archList = archParsed && archParsed.advisories ? archParsed.advisories : []
+  var archList = objectList(archParsed, "advisories")
   for (var i = 0; i < archList.length; i++) rows.push(archRow(archList[i]))
-  var kevList = kevParsed && kevParsed.vulnerabilities ? kevParsed.vulnerabilities : []
+  var openList = objectList(archParsed, "unconfirmed")
+  for (var u = 0; u < openList.length; u++) rows.push(archRow(openList[u]))
+  var kevList = objectList(kevParsed, "vulnerabilities")
   for (var j = 0; j < kevList.length; j++) rows.push(kevRow(kevList[j]))
-  var nvdList = nvdParsed && nvdParsed.cves ? nvdParsed.cves : []
+  var nvdList = objectList(nvdParsed, "cves")
   for (var k = 0; k < nvdList.length; k++) rows.push(nvdRow(nvdList[k]))
-  var alertList = alertsParsed && alertsParsed.advisories ? alertsParsed.advisories : []
+  var alertList = objectList(alertsParsed, "advisories")
   for (var l = 0; l < alertList.length; l++) rows.push(alertRow(alertList[l]))
-  var osvList = osvParsed && osvParsed.findings ? osvParsed.findings : []
+  var osvList = objectList(osvParsed, "findings")
   for (var m = 0; m < osvList.length; m++) rows.push(osvRow(osvList[m]))
-  var ghsaList = ghsaParsed && ghsaParsed.advisories ? ghsaParsed.advisories : []
+  var ghsaList = objectList(ghsaParsed, "advisories")
   for (var n = 0; n < ghsaList.length; n++) rows.push(ghsaRow(ghsaList[n]))
-  var trivyList = trivyParsed && trivyParsed.findings ? trivyParsed.findings : []
+  var trivyList = objectList(trivyParsed, "findings")
   for (var o = 0; o < trivyList.length; o++) rows.push(trivyRow(trivyList[o]))
   return rows
 }
@@ -326,68 +337,109 @@ function exploitMerge(rows, exploitdbParsed) {
   return rows
 }
 
-// installMerge runs on every enrichedRows recompute (Panel.qml), which fires
-// once per completed fetch source — but installedMap itself only changes
-// once, at startup (Panel.qml's installedProcess runs a single "pacman -Q",
-// not part of refresh()). Caching the joined haystack by installedMap's
-// identity means the ~9 recomputes an unpause burst triggers reuse the same
-// derived haystack instead of rebuilding it from scratch each time.
-//
-// The haystack is every lowercased installed package name joined with U+0000
-// (a byte that can never appear in a package/vendor/product name), so
-// kevMatchesInstalled can test "does this substring occur in any installed
-// name" with one native String.indexOf() instead of looping every package
-// name in JS. U+0000 as separator (rather than no separator, or one that
-// could plausibly appear in a name) guarantees a match can never span two
-// package names, since the search pattern itself never contains U+0000.
-var _installedHaystackCacheKey = null
-var _installedHaystackCache = null
+// Set of normalized installed package names, cached by installedMap identity
+// because installMerge runs on every enrichedRows recompute.
+var _installedNamesKey = null
+var _installedNames = null
+
+function normalizeName(text) {
+  return String(text || "").toLowerCase().replace(/[^a-z0-9+]+/g, "-").replace(/^-+|-+$/g, "")
+}
+
+function installedNameSet(installedMap) {
+  if (_installedNamesKey === installedMap) return _installedNames
+  var set = Object.create(null)
+  Object.keys(installedMap).forEach(function(raw) {
+    var n = normalizeName(raw).replace(/^lib32-/, "").replace(/-(bin|git)$/, "")
+    set[n] = raw
+    // freetype2 -> freetype, so a versioned package name still matches.
+    var bare = n.replace(/[0-9]+$/, "")
+    if (bare.length >= 5 && !set[bare]) set[bare] = raw
+  })
+  _installedNamesKey = installedMap
+  _installedNames = set
+  return set
+}
+
+// Asks fix-fetch about unconfirmed Arch rows and KEV rows matched to an
+// installed package: "CVE:package[:last affected version]".
+function fixArgs(rows) {
+  var seen = Object.create(null), out = []
+  var add = function(s) { if (!seen[s]) { seen[s] = true; out.push(s) } }
+  rows.forEach(function(r) {
+    if (r.type === "arch" && r.unconfirmed) {
+      rowPackages(r).forEach(function(p) {
+        r.cves.forEach(function(c) { add(c + ":" + p + ":" + r.lastAffected) })
+      })
+    } else if (r.type === "kev" && r.installed && r.matchedPackage) {
+      add(r.id + ":" + r.matchedPackage)
+    }
+  })
+  return out
+}
+
+function rowPackages(row) {
+  return String(row.packages || "").split(";").map(function(p) { return p.split("=")[0] })
+    .filter(function(p) { return p !== "" })
+}
+
+// Drops unconfirmed rows whose every CVE is proven patched in every listed
+// package, and takes the INSTALLED tag off patched KEV rows.
+function fixMerge(rows, fixParsed) {
+  if (!fixParsed || fixParsed.ok !== true || !fixParsed.fixed) return rows
+  var fixed = fixParsed.fixed
+  return rows.filter(function(r) {
+    if (r.type === "kev" && r.installed && fixed[r.id + "|" + r.matchedPackage]) {
+      r.installed = false
+      r.patched = true
+    }
+    if (r.type !== "arch" || !r.unconfirmed || r.cves.length === 0) return true
+    var pkgs = rowPackages(r)
+    return !(pkgs.length > 0 && pkgs.every(function(p) {
+      return r.cves.every(function(c) { return !!fixed[c + "|" + p] })
+    }))
+  })
+}
 
 function installMerge(rows, installedMap) {
   if (!installedMap) return rows
-  var haystack
-  if (_installedHaystackCacheKey === installedMap) {
-    haystack = _installedHaystackCache
-  } else {
-    var namesLower = Object.keys(installedMap).map(function(n) {
-      return String(n).toLowerCase()
-    })
-    haystack = " " + namesLower.join(" ") + " "
-    _installedHaystackCacheKey = installedMap
-    _installedHaystackCache = haystack
-  }
+  var names = installedNameSet(installedMap)
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i]
     if (row.type !== "kev") continue
-    row.installed = kevMatchesInstalled(row.vendor, row.product, haystack)
+    row.matchedPackage = kevMatchesInstalled(row.vendor, row.product, names)
+    row.installed = row.matchedPackage !== ""
   }
   return rows
 }
 
-// Fuzzy match: true if the product (or a long-enough vendor name) occurs as
-// a substring of any installed package name. Handles cases like
-// vendor="Acme" product="Widget" matching package "acme-widget" or just
-// "widget". Takes the joined haystack built by installMerge (see above)
-// rather than deriving or looping it itself.
-//
-// This used to also check "do vendor AND product both occur in the SAME
-// package name" (a per-package loop, checking pkg.indexOf(v) and
-// pkg.indexOf(p) together) to avoid a false match when the vendor name and
-// product name happen to occur in two unrelated packages. That check was
-// dead code: within a single package's loop iteration, the compound check
-// can only be reached when the direct product check on that same package
-// just failed (pkg.indexOf(p) < 0) — but the compound check also requires
-// pkg.indexOf(p) >= 0, which was just shown false, so it can never
-// contribute a match. Removing it doesn't change behavior (verified against
-// live KEV/package data — 0 mismatches across 1,710 real rows) and is what
-// makes this a single haystack search rather than a per-package loop.
-function kevMatchesInstalled(vendor, product, haystack) {
-  var v = String(vendor || "").toLowerCase()
-  var p = String(product || "").toLowerCase()
-  if (p && haystack.indexOf(p) >= 0) return true
-  // Vendor-only match for long-enough vendor names (avoid false positives on "a")
-  if (v && v.length >= 4 && haystack.indexOf(v) >= 0) return true
-  return false
+// Products whose Arch package name differs from the KEV product name.
+var KEV_ALIASES = {
+  "linux/kernel": ["linux", "linux-lts", "linux-zen", "linux-hardened"],
+  "linux/linux-kernel": ["linux", "linux-lts", "linux-zen", "linux-hardened"],
+  "google/chromium": ["chromium", "google-chrome"],
+  "google/chromium-v8": ["chromium", "google-chrome"],
+  "google/chrome": ["chromium", "google-chrome"],
+  "google/chromium-v8-engine": ["chromium", "google-chrome"]
+}
+
+// Matches if the product is a whole installed package name, alone ("sudo") or
+// with its vendor ("acme-widget"). Returns that package, or "".
+// Never substring or vendor-only: those
+// matched "Windows" to kwindowsystem. Matches by name, not version.
+function kevMatchesInstalled(vendor, product, names) {
+  var v = normalizeName(vendor)
+  var parts = String(product || "").split(/,|\band\b/i)
+  for (var i = 0; i < parts.length; i++) {
+    var p = normalizeName(parts[i])
+    if (!p) continue
+    if (names[v + "-" + p]) return names[v + "-" + p]
+    // One- and two-letter product names are too vague to match alone.
+    if (p.length >= 3 && names[p]) return names[p]
+    var aliases = KEV_ALIASES[v + "/" + p] || (v === "google" && p.indexOf("chromium") === 0 ? KEV_ALIASES["google/chromium"] : [])
+    for (var k = 0; k < aliases.length; k++) if (names[aliases[k]]) return names[aliases[k]]
+  }
+  return ""
 }
 
 // --- Filtering -------------------------------------------------------------
@@ -402,8 +454,15 @@ function kevRecentFilter(rows, days) {
   })
 }
 
+// Confirmed advisories only: this drives notifications.
 function archRows(rows) {
-  return rows.filter(function(r) { return r.type === "arch" })
+  return rows.filter(function(r) { return r.type === "arch" && !r.unconfirmed })
+}
+
+// Open advisories whose installed version is newer than the last one Arch
+// recorded as affected. Shown, but never counted in the badge or notified.
+function unconfirmedRows(rows) {
+  return rows.filter(function(r) { return r.type === "arch" && r.unconfirmed })
 }
 
 function kevRows(rows) {
@@ -510,6 +569,13 @@ function foreignPackages(aurList, flatpakList) {
   return sortByName(tagged)
 }
 
+// For text handed to Omarchy parts that may read it as markup (the bar
+// tooltip, notifications): no tag can survive without angle brackets.
+function safeText(text, max) {
+  return String(text === undefined || text === null ? "" : text)
+    .replace(/</g, "\u2039").replace(/>/g, "\u203a").slice(0, max || 500)
+}
+
 function firstCve(row) {
   // Deliberately duck-typed rather than Array.isArray(): rows read back out
   // of a ListView delegate's `modelData` marshal `cves` into a QML sequence
@@ -540,7 +606,7 @@ function archFixState(row) {
 // with no released version). Same "always a full-system update" rule as
 // archFixState — this only counts, it never composes a different command.
 function fixableSummary(rows) {
-  var archOnly = rows.filter(function(r) { return r && r.type === "arch" })
+  var archOnly = rows.filter(function(r) { return r && r.type === "arch" && !r.unconfirmed })
   var fixable = archOnly.filter(function(r) { return !r.unfixed && r.fixed }).length
   return { fixable: fixable, total: archOnly.length }
 }
@@ -607,11 +673,18 @@ function riskScore(row) {
 
 // --- Notification helpers --------------------------------------------------
 
-function newNotifiable(rows, notified, now, cooldownMs) {
+// A row is notifiable the first time it appears, or when it reappears after
+// being missing from this source's successful fetches for at least
+// cooldownMs. notified[id] is the last time the row was seen (the caller
+// refreshes it for every row still present), and prevSeenAt is when this
+// source last fetched successfully (0 if unknown, e.g. after a shell reload).
+// A row that's simply still present is never re-notified, and a failed fetch
+// or paused scheduler doesn't count as the row going away.
+function newNotifiable(rows, notified, prevSeenAt, cooldownMs) {
   var out = []
   for (var i = 0; i < rows.length; i++) {
-    var last = notified[rows[i].id] || 0
-    if (now - last >= cooldownMs) out.push(rows[i])
+    var last = notified[rows[i].id]
+    if (last === undefined || (prevSeenAt > 0 && prevSeenAt - last >= cooldownMs)) out.push(rows[i])
   }
   return out
 }
@@ -681,6 +754,15 @@ function pruneNotified(notified, maxAgeMs) {
 
 function sourceOk(parsed) {
   return parsed ? parsed.ok === true : false
+}
+
+// Pill text for a source that has reported: a plain "ok" only when the data
+// is both fresh and complete.
+function sourceState(parsed) {
+  if (!sourceOk(parsed)) return "error"
+  if (parsed.stale === true) return "stale"
+  if (parsed.failed > 0) return "partial"
+  return "ok"
 }
 
 function sourceError(parsed) {

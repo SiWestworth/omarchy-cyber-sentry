@@ -43,7 +43,12 @@ Panel {
   readonly property string osvPath: Qt.resolvedUrl("osv-fetch").toString().replace(/^file:\/\//, "")
   readonly property string ghsaPath: Qt.resolvedUrl("ghsa-fetch").toString().replace(/^file:\/\//, "")
   readonly property string needrestartPath: Qt.resolvedUrl("needrestart-fetch").toString().replace(/^file:\/\//, "")
+  readonly property string fixPath: Qt.resolvedUrl("fix-fetch").toString().replace(/^file:\/\//, "")
   readonly property string trivyPath: Qt.resolvedUrl("trivy-fetch").toString().replace(/^file:\/\//, "")
+
+  readonly property string aurPath: Qt.resolvedUrl("aur-fetch").toString().replace(/^file:\/\//, "")
+  readonly property string restartPath: Qt.resolvedUrl("restart-fetch").toString().replace(/^file:\/\//, "")
+  readonly property string firmwarePath: Qt.resolvedUrl("firmware-fetch").toString().replace(/^file:\/\//, "")
 
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/settings"
   readonly property string configPath: stateDir + "/cyber-sentry.json"
@@ -72,6 +77,9 @@ Panel {
   readonly property bool ghsaEnabled: setting("ghsaEnabled", true)
   readonly property bool needrestartEnabled: setting("needrestartEnabled", true)
   readonly property bool trivyEnabled: setting("trivyEnabled", true)
+  readonly property bool aurCheckEnabled: setting("aurCheckEnabled", true)
+  readonly property bool restartCheckEnabled: setting("restartCheckEnabled", true)
+  readonly property bool firmwareCheckEnabled: setting("firmwareCheckEnabled", true)
   readonly property bool notifyOnAffected: setting("notifyOnAffected", true)
   readonly property bool notifyOnKev: setting("notifyOnKev", true)
   readonly property bool notifyOnNvd: setting("notifyOnNvd", false)
@@ -100,6 +108,14 @@ Panel {
   property var ghsaParsed: null
   property var needrestartParsed: null
   property var trivyParsed: null
+  property var aurParsed: null
+  property bool aurFetching: false
+  property var restartParsed: null
+  property bool restartFetching: false
+  property var firmwareParsed: null
+  property bool firmwareFetching: false
+  property var fixParsed: null
+  property bool fixRerun: false
   property var installedMap: ({})
   property var aurPackages: []
   property var flatpakPackages: []
@@ -121,6 +137,9 @@ Panel {
   property bool needrestartFetching: false
   property bool trivyFetching: false
   property var notified: ({})
+  // Per-source time of the last successful notification pass (in-memory
+  // only); see SentryModel.newNotifiable for how it gates re-notification.
+  property var notifySeenAt: ({})
   property real lastDigestAt: 0
   property bool stateLoaded: false
   property var history: []
@@ -200,7 +219,36 @@ Panel {
     if (epssParsed) r = SentryModel.epssMerge(r, epssParsed)
     if (exploitdbParsed) r = SentryModel.exploitMerge(r, exploitdbParsed)
     if (Object.keys(installedMap).length > 0) r = SentryModel.installMerge(r, installedMap)
+    var wanted = r
+    if (kevRecentDays > 0) wanted = r.filter(function(x) { return x.type !== "kev" })
+      .concat(SentryModel.kevRecentFilter(SentryModel.kevRows(r), kevRecentDays))
+    checkFixes(SentryModel.fixArgs(wanted))
+    if (fixParsed) r = SentryModel.fixMerge(r, fixParsed)
     enrichedRows = r
+  }
+
+  // Runs when the list of questions, or the installed versions, changed.
+  property string fixAsked: ""
+  function checkFixes(args) {
+    var key = args.join(" ") + "#" + JSON.stringify(installedMap) + "#" + fixRound
+    if (key === fixAsked || args.length === 0) return
+    if (fixProcess.running) { fixRerun = true; return }
+    fixAsked = key
+    fixProcess.command = ["/usr/bin/timeout", "-k", "5", "900", fixPath].concat(args)
+    fixProcess.running = true
+  }
+  // Raised on each refresh so lookups that didn't finish are retried.
+  property int fixRound: 0
+
+  function applyFix(exitCode, out) {
+    var parsed = null
+    if (exitCode === 0) {
+      try { parsed = JSON.parse(String(out || "")) } catch (e) { parsed = null }
+    }
+    // After a failed check nothing is hidden on old evidence.
+    fixParsed = parsed && parsed.ok === true ? parsed : null
+    fixRerun = false
+    enrichedRowsDebounce.restart()
   }
 
   readonly property var watchlist: {
@@ -237,11 +285,16 @@ Panel {
 
   property string searchQuery: ""
 
+  readonly property var unconfirmedRows: SentryModel.sortBySeverity(
+    SentryModel.filterOutDismissed(
+      SentryModel.filterByThresholdOrWatched(SentryModel.unconfirmedRows(enrichedRows), severityThreshold, watchlist),
+      dismissed))
+  // Confirmed advisories first, then the unconfirmed ones.
   readonly property var systemRows: SentryModel.filterBySearch(SentryModel.sortBySeverity(
     SentryModel.filterOutDismissed(
       SentryModel.filterByThresholdOrWatched(SentryModel.archRows(enrichedRows), severityThreshold, watchlist),
       dismissed)
-  ), searchQuery).slice(0, maxItems)
+  ).concat(unconfirmedRows), searchQuery).slice(0, maxItems)
   readonly property var fixSummary: SentryModel.fixableSummary(systemRows)
   readonly property var kevFiltered: {
     var kRows = SentryModel.kevRows(enrichedRows)
@@ -277,7 +330,7 @@ Panel {
   readonly property int badgeCount: SentryModel.affectedCount(archParsed, severityThreshold)
   readonly property int kevCount: kevFiltered.length
   // Intentionally excludes foreignCount — see its declaration above.
-  readonly property int totalBadge: showKevBadge ? badgeCount + kevCount : badgeCount
+  readonly property int totalBadge: (showKevBadge ? badgeCount + kevCount : badgeCount) + badPackages.length
   readonly property bool badgeVisible: showBadge && totalBadge > 0 && !paused
 
   // Theme-derived severity colors, following the same idiom Omarchy's own
@@ -309,56 +362,56 @@ Panel {
     if (!archEnabled) return "off"
     if (archFetching) return "syncing"
     if (archParsed === null) return "idle"
-    return SentryModel.sourceOk(archParsed) ? "ok" : "error"
+    return SentryModel.sourceState(archParsed)
   }
 
   readonly property string kevStatusLabel: {
     if (!kevEnabled) return "off"
     if (kevFetching) return "syncing"
     if (kevParsed === null) return "idle"
-    return SentryModel.sourceOk(kevParsed) ? "ok" : "error"
+    return SentryModel.sourceState(kevParsed)
   }
 
   readonly property string nvdStatusLabel: {
     if (!nvdEnabled) return "off"
     if (nvdFetching) return "syncing"
     if (nvdParsed === null) return "idle"
-    return SentryModel.sourceOk(nvdParsed) ? "ok" : "error"
+    return SentryModel.sourceState(nvdParsed)
   }
 
   readonly property string alertsStatusLabel: {
     if (!alertsEnabled) return "off"
     if (alertsFetching) return "syncing"
     if (alertsParsed === null) return "idle"
-    return SentryModel.sourceOk(alertsParsed) ? "ok" : "error"
+    return SentryModel.sourceState(alertsParsed)
   }
 
   readonly property string epssStatusLabel: {
     if (!epssEnabled) return "off"
     if (epssFetching) return "syncing"
     if (epssParsed === null) return "idle"
-    return SentryModel.sourceOk(epssParsed) ? "ok" : "error"
+    return SentryModel.sourceState(epssParsed)
   }
 
   readonly property string exploitdbStatusLabel: {
     if (!exploitdbEnabled) return "off"
     if (exploitdbFetching) return "syncing"
     if (exploitdbParsed === null) return "idle"
-    return SentryModel.sourceOk(exploitdbParsed) ? "ok" : "error"
+    return SentryModel.sourceState(exploitdbParsed)
   }
 
   readonly property string osvStatusLabel: {
     if (!osvEnabled) return "off"
     if (osvFetching) return "syncing"
     if (osvParsed === null) return "idle"
-    return SentryModel.sourceOk(osvParsed) ? "ok" : "error"
+    return SentryModel.sourceState(osvParsed)
   }
 
   readonly property string ghsaStatusLabel: {
     if (!ghsaEnabled) return "off"
     if (ghsaFetching) return "syncing"
     if (ghsaParsed === null) return "idle"
-    return SentryModel.sourceOk(ghsaParsed) ? "ok" : "error"
+    return SentryModel.sourceState(ghsaParsed)
   }
 
   readonly property string needrestartStatusLabel: {
@@ -366,7 +419,7 @@ Panel {
     if (needrestartFetching) return "syncing"
     if (needrestartParsed === null) return "idle"
     if (!SentryModel.sourceOk(needrestartParsed)) return "error"
-    return needrestartParsed.available ? "ok" : "n/a"
+    return !needrestartParsed.available ? "unknown" : needrestartParsed.kernelStatus === "outdated" ? "reboot" : "ok"
   }
 
   readonly property string trivyStatusLabel: {
@@ -374,7 +427,7 @@ Panel {
     if (trivyFetching) return "syncing"
     if (trivyParsed === null) return "idle"
     if (!SentryModel.sourceOk(trivyParsed)) return "error"
-    return trivyParsed.available ? "ok" : "n/a"
+    return trivyParsed.available ? SentryModel.sourceState(trivyParsed) : "not installed"
   }
 
   readonly property bool kernelNeedsReboot: needrestartEnabled
@@ -392,13 +445,43 @@ Panel {
     return SentryModel.timeAgo(newest, Date.now())
   }
 
+  // Enabled sources whose last check failed, so an empty result is never
+  // described as "up to date".
+  readonly property var failedSources: {
+    // Read from the last result, not the label, so it doesn't flicker while
+    // a new check is running.
+    var all = [["Arch", archEnabled, archParsed], ["KEV", kevEnabled, kevParsed], ["NVD", nvdEnabled, nvdParsed],
+      ["alerts", alertsEnabled, alertsParsed], ["OSV", osvEnabled, osvParsed], ["GHSA", ghsaEnabled, ghsaParsed],
+      ["AUR list", aurCheckEnabled, aurParsed], ["restart", restartCheckEnabled, restartParsed],
+      ["firmware", firmwareCheckEnabled, firmwareParsed]]
+    return all.filter(function(s) { return s[1] && s[2] !== null && (!SentryModel.sourceOk(s[2]) || s[2].failed > 0) })
+      .map(function(s) { return s[0] })
+  }
+  readonly property bool unknownState: initialized && !paused && failedSources.length > 0
+
+  readonly property var badPackages: aurCheckEnabled && SentryModel.sourceOk(aurParsed) ? aurParsed.hits : []
+  readonly property var stalePrograms: restartCheckEnabled && SentryModel.sourceOk(restartParsed) ? restartParsed.programs : []
+  readonly property var firmwareUpdates: firmwareCheckEnabled && SentryModel.sourceOk(firmwareParsed) ? firmwareParsed.updates : []
+
+  function checkLabel(enabled, fetching, parsed) {
+    if (!enabled) return "off"
+    if (fetching) return "syncing"
+    if (parsed === null) return "idle"
+    if (parsed.ok === true && parsed.available === false) return "not installed"
+    var state = SentryModel.sourceState(parsed)
+    return state !== "error" && parsed.count > 0 ? String(parsed.count) : state
+  }
+
   readonly property string summary: {
     if (paused) return "Sentry paused"
     if (!initialized) return "Checking for threats…"
-    if (archEnabled && archParsed !== null && !SentryModel.sourceOk(archParsed))
-      return "Arch feed unavailable: " + SentryModel.sourceError(archParsed)
     var parts = []
+    if (badPackages.length > 0) parts.push(badPackages.length + " package on Arch's tampered list")
+    if (stalePrograms.length > 0) parts.push(stalePrograms.length + " to restart")
+    if (firmwareUpdates.length > 0) parts.push(firmwareUpdates.length + " firmware")
+    if (failedSources.length > 0) parts.push("not checked: " + failedSources.join(", "))
     if (badgeCount > 0) parts.push(badgeCount + " affected")
+    if (unconfirmedRows.length > 0) parts.push(unconfirmedRows.length + " unconfirmed")
     if (kevCount > 0) parts.push(kevCount + " exploited")
     if (nvdRows.length > 0) parts.push(nvdRows.length + " recent CVE")
     if (alertRows.length > 0) parts.push(alertRows.length + " alert")
@@ -409,47 +492,86 @@ Panel {
   }
 
   // --- fetching -------------------------------------------------------------
+  function refreshInstalled() {
+    // Absolute path, not ambient-PATH "pacman" — this drives the same
+    // installed-package correlation the fetch scripts' security checks
+    // depend on; a shadowed pacman would silently poison it.
+    if (!installedProcess.running) {
+      installedProcess.command = ["/usr/bin/pacman", "-Q"]
+      installedProcess.running = true
+    }
+    if (!aurProcess.running) {
+      aurProcess.command = ["/usr/bin/pacman", "-Qm"]
+      aurProcess.running = true
+    }
+    // Flatpak is optional and often absent — wrapped in a shell existence
+    // check on the fixed absolute path (never ambient-PATH "flatpak") so
+    // this always exits cleanly when it's not installed.
+    if (!flatpakProcess.running) {
+      flatpakProcess.command = ["/bin/sh", "-c",
+        "test -x /usr/bin/flatpak && /usr/bin/flatpak list --app --columns=application,version || true"]
+      flatpakProcess.running = true
+    }
+  }
+
   function refresh() {
     if (paused) return
+    if (!fixProcess.running) fixRound++
+    refreshInstalled()
     if (archEnabled && !archFetching) {
       archFetching = true
-      archProcess.command = [archPath]
+      archProcess.command = ["/usr/bin/timeout", "-k", "5", "120", archPath]
       archProcess.running = true
     }
     if (kevEnabled && !kevFetching) {
       kevFetching = true
-      kevProcess.command = [kevPath]
+      kevProcess.command = ["/usr/bin/timeout", "-k", "5", "120", kevPath]
       kevProcess.running = true
     }
     if (nvdEnabled && !nvdFetching) {
       nvdFetching = true
-      nvdProcess.command = [nvdPath]
+      nvdProcess.command = ["/usr/bin/timeout", "-k", "5", "180", nvdPath]
       nvdProcess.running = true
     }
     if (alertsEnabled && !alertsFetching) {
       alertsFetching = true
-      alertsProcess.command = [alertsPath]
+      alertsProcess.command = ["/usr/bin/timeout", "-k", "5", "90", alertsPath]
       alertsProcess.running = true
     }
     if (osvEnabled && !osvFetching) {
       osvFetching = true
-      osvProcess.command = [osvPath]
+      osvProcess.command = ["/usr/bin/timeout", "-k", "5", "900", osvPath]
       osvProcess.running = true
     }
     if (ghsaEnabled && !ghsaFetching) {
       ghsaFetching = true
-      ghsaProcess.command = [ghsaPath]
+      ghsaProcess.command = ["/usr/bin/timeout", "-k", "5", "120", ghsaPath]
       ghsaProcess.running = true
     }
     if (needrestartEnabled && !needrestartFetching) {
       needrestartFetching = true
-      needrestartProcess.command = [needrestartPath]
+      needrestartProcess.command = ["/usr/bin/timeout", "-k", "5", "60", needrestartPath]
       needrestartProcess.running = true
     }
     if (trivyEnabled && !trivyFetching) {
       trivyFetching = true
-      trivyProcess.command = [trivyPath]
+      trivyProcess.command = ["/usr/bin/timeout", "-k", "5", "480", trivyPath]
       trivyProcess.running = true
+    }
+    if (aurCheckEnabled && !aurFetching) {
+      aurFetching = true
+      aurListProcess.command = ["/usr/bin/timeout", "-k", "5", "90", aurPath]
+      aurListProcess.running = true
+    }
+    if (restartCheckEnabled && !restartFetching) {
+      restartFetching = true
+      restartProcess.command = ["/usr/bin/timeout", "-k", "5", "60", restartPath]
+      restartProcess.running = true
+    }
+    if (firmwareCheckEnabled && !firmwareFetching) {
+      firmwareFetching = true
+      firmwareProcess.command = ["/usr/bin/timeout", "-k", "5", "240", firmwarePath]
+      firmwareProcess.running = true
     }
     // EPSS and ExploitDB read the CVE list from arch/kev's cache files, so
     // they must not launch until arch-fetch and kev-fetch have written them.
@@ -469,13 +591,13 @@ Panel {
     if (epssEnabled && !epssFetching && !epssStarted) {
       epssStarted = true
       epssFetching = true
-      epssProcess.command = [epssPath]
+      epssProcess.command = ["/usr/bin/timeout", "-k", "5", "600", epssPath]
       epssProcess.running = true
     }
     if (exploitdbEnabled && !exploitdbFetching && !exploitdbStarted) {
       exploitdbStarted = true
       exploitdbFetching = true
-      exploitdbProcess.command = [exploitdbPath]
+      exploitdbProcess.command = ["/usr/bin/timeout", "-k", "5", "300", exploitdbPath]
       exploitdbProcess.running = true
     }
   }
@@ -500,6 +622,7 @@ Panel {
     if (alertRows.length > 0) parts.push(alertRows.length + " alert")
     if (osvRows.length > 0) parts.push(osvRows.length + " dev package")
     if (trivyRows.length > 0) parts.push(trivyRows.length + " container")
+    if (failedSources.length > 0) parts.push("not checked: " + failedSources.join(", "))
     var body = parts.length > 0 ? parts.join(" · ") : "No threats matching the threshold — you are up to date"
 
     lastDigestAt = now
@@ -515,7 +638,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "arch", error: detail !== "" ? detail : "arch-fetch exited " + exitCode }
+      parsed = { ok: false, source: "arch", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "arch-fetch exited " + exitCode }
     }
     archParsed = parsed
     initialized = true
@@ -533,7 +656,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "kev", error: detail !== "" ? detail : "kev-fetch exited " + exitCode }
+      parsed = { ok: false, source: "kev", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "kev-fetch exited " + exitCode }
     }
     kevParsed = parsed
     initialized = true
@@ -551,7 +674,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "nvd", error: detail !== "" ? detail : "nvd-fetch exited " + exitCode }
+      parsed = { ok: false, source: "nvd", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "nvd-fetch exited " + exitCode }
     }
     nvdParsed = parsed
     initialized = true
@@ -567,7 +690,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "alerts", error: detail !== "" ? detail : "alerts-fetch exited " + exitCode }
+      parsed = { ok: false, source: "alerts", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "alerts-fetch exited " + exitCode }
     }
     alertsParsed = parsed
     initialized = true
@@ -583,7 +706,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "epss", error: detail !== "" ? detail : "epss-fetch exited " + exitCode }
+      parsed = { ok: false, source: "epss", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "epss-fetch exited " + exitCode }
     }
     epssParsed = parsed
     initialized = true
@@ -598,7 +721,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "exploitdb", error: detail !== "" ? detail : "exploitdb-fetch exited " + exitCode }
+      parsed = { ok: false, source: "exploitdb", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "exploitdb-fetch exited " + exitCode }
     }
     exploitdbParsed = parsed
     initialized = true
@@ -613,7 +736,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "osv", error: detail !== "" ? detail : "osv-fetch exited " + exitCode }
+      parsed = { ok: false, source: "osv", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "osv-fetch exited " + exitCode }
     }
     osvParsed = parsed
     initialized = true
@@ -628,7 +751,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "ghsa", error: detail !== "" ? detail : "ghsa-fetch exited " + exitCode }
+      parsed = { ok: false, source: "ghsa", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "ghsa-fetch exited " + exitCode }
     }
     ghsaParsed = parsed
     initialized = true
@@ -643,7 +766,7 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "needrestart", error: detail !== "" ? detail : "needrestart-fetch exited " + exitCode }
+      parsed = { ok: false, source: "needrestart", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "needrestart-fetch exited " + exitCode }
     }
     needrestartParsed = parsed
     initialized = true
@@ -657,11 +780,47 @@ Panel {
     }
     if (!parsed || parsed.ok !== true) {
       var detail = String(err || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "")
-      parsed = { ok: false, source: "trivy", error: detail !== "" ? detail : "trivy-fetch exited " + exitCode }
+      parsed = { ok: false, source: "trivy", error: parsed && parsed.error ? String(parsed.error) : detail !== "" ? detail : "trivy-fetch exited " + exitCode }
     }
     trivyParsed = parsed
     initialized = true
     enrichedRowsDebounce.restart()
+  }
+
+  function parseResult(source, exitCode, out) {
+    var parsed = null
+    if (exitCode === 0) {
+      try { parsed = JSON.parse(String(out || "")) } catch (e) { parsed = null }
+    }
+    if (parsed && parsed.ok === true) return parsed
+    return { ok: false, source: source, error: parsed && parsed.error ? String(parsed.error) : source + "-fetch exited " + exitCode }
+  }
+
+  function applyAur(exitCode, out) {
+    aurFetching = false
+    aurParsed = parseResult("aur", exitCode, out)
+    notifyBadPackages()
+  }
+
+  function applyRestart(exitCode, out) {
+    restartFetching = false
+    restartParsed = parseResult("restart", exitCode, out)
+  }
+
+  function applyFirmware(exitCode, out) {
+    firmwareFetching = false
+    firmwareParsed = parseResult("firmware", exitCode, out)
+  }
+
+  // Tells you once per package, remembered across restarts.
+  function notifyBadPackages() {
+    if (!stateLoaded) return
+    var fresh = badPackages.filter(function(h) { return notified["aur:" + h.name] === undefined })
+    badPackages.forEach(function(h) { notified["aur:" + h.name] = Date.now() })
+    if (fresh.length === 0) return
+    saveNotifyState()
+    sendNotification("Package on Arch's tampered list",
+      fresh.map(function(h) { return h.name }).join(", "), true)
   }
 
   // --- notifications --------------------------------------------------------
@@ -678,37 +837,44 @@ Panel {
       }
     }
 
+    // A failed fetch yields no rows, which must not look like every item
+    // disappearing — skip it so seen timestamps stay put.
+    var parsedByType = { arch: archParsed, kev: kevParsed, nvd: nvdParsed, alerts: alertsParsed }
+    if (!SentryModel.sourceOk(parsedByType[type])) return
+
     var now = Date.now()
-    var fresh = []
+    var prevSeenAt = notifySeenAt[type] || 0
+    var candidates = []
     // Built fresh here rather than read from enrichedRows: enrichedRows is
     // now debounced (see its declaration above), so it can briefly lag the
     // source that just landed. Notification timing must not depend on that
     // debounce window, and buildRows() alone (no installMerge) is cheap.
     var rows = SentryModel.buildRows(archParsed, kevParsed, nvdParsed, alertsParsed, osvParsed, ghsaParsed, trivyParsed)
     if (type === "arch" && notifyOnAffected) {
-      fresh = SentryModel.newNotifiable(
-        SentryModel.filterByThreshold(SentryModel.archRows(rows), severityThreshold),
-        notified, now, notifyCooldownMs)
+      candidates = SentryModel.filterByThreshold(SentryModel.archRows(rows), severityThreshold)
     } else if (type === "kev" && notifyOnKev) {
-      fresh = SentryModel.newNotifiable(SentryModel.kevRows(rows), notified, now, notifyCooldownMs)
+      candidates = SentryModel.kevRows(rows)
     } else if (type === "nvd" && notifyOnNvd) {
-      fresh = SentryModel.newNotifiable(
-        SentryModel.filterByThreshold(SentryModel.nvdRows(rows), severityThreshold),
-        notified, now, notifyCooldownMs)
+      candidates = SentryModel.filterByThreshold(SentryModel.nvdRows(rows), severityThreshold)
     } else if (type === "alerts" && notifyOnAlerts) {
-      fresh = SentryModel.newNotifiable(SentryModel.alertRows(rows), notified, now, notifyCooldownMs)
+      candidates = SentryModel.alertRows(rows)
     }
+    var fresh = SentryModel.newNotifiable(candidates, notified, prevSeenAt, notifyCooldownMs)
+    // Refresh every still-present row, not just the fresh ones, so an item
+    // that stays in the feed is never re-notified and the 7-day prune only
+    // forgets items that have actually been gone that long.
+    SentryModel.markAllSeen(candidates, notified, now)
+    notifySeenAt[type] = now
+    saveNotifyState()
 
     if (fresh.length === 0) return
     var isUrgent = false
     var text = SentryModel.notificationText(fresh[0])
     for (var i = 0; i < fresh.length; i++) {
-      notified[fresh[i].id] = now
       if (fresh[i].type === "arch" && SentryModel.severityRank(fresh[i].severity) >= 2) isUrgent = true
       if (fresh[i].type === "kev") isUrgent = true
       if (fresh[i].type === "nvd") isUrgent = true
     }
-    saveNotifyState()
     if (fresh.length === 1) {
       sendNotification(text.headline, text.body, isUrgent)
     } else {
@@ -733,7 +899,8 @@ Panel {
     // following args and makes the whole call exit 1 — every notification
     // was silently failing to send because of it.
     notificationProcess.command = ["/usr/bin/omarchy-notification-send", "--app-name", "sentry",
-      "-u", isUrgent ? "critical" : "normal", "-g", shieldGlyph, headline, body]
+      "-u", isUrgent ? "critical" : "normal", "-g", shieldGlyph,
+      SentryModel.safeText(headline, 200), SentryModel.safeText(body, 500)]
     notificationProcess.running = true
   }
 
@@ -816,7 +983,7 @@ Panel {
     cveDetailOpen = true
 
     cveProcess.running = false
-    cveProcess.command = [cvePath, cve]
+    cveProcess.command = ["/usr/bin/timeout", "-k", "5", "60", cvePath, cve]
     cveProcess.running = true
   }
 
@@ -848,6 +1015,16 @@ Panel {
     return parts.join("\n")
   }
 
+  function applyInstalled(out) {
+    // A failed pacman call must not wipe a good list.
+    if (String(out || "").trim() === "") return
+    var map = ({})
+    var list = SentryModel.parsePackageList(out)
+    for (var i = 0; i < list.length; i++) map[list[i].name] = list[i].version
+    installedMap = map
+    enrichedRowsDebounce.restart()
+  }
+
   function applyCveDetail(exitCode, out, err) {
     var parsed = null
     if (exitCode === 0) {
@@ -871,21 +1048,7 @@ Panel {
     configFile.reload()
     notifyStateFile.reload()
     historyFile.reload()
-    // Absolute path, not ambient-PATH "pacman" — this drives the same
-    // installed-package correlation the fetch scripts' security checks
-    // depend on; a shadowed pacman would silently poison it.
-    installedProcess.command = ["/usr/bin/pacman", "-Q"]
-    installedProcess.running = true
-    aurProcess.command = ["/usr/bin/pacman", "-Qm"]
-    aurProcess.running = true
-    // Flatpak is optional and often absent — wrapped in a shell existence
-    // check on the fixed absolute path (never ambient-PATH "flatpak") so
-    // this always exits cleanly (empty output, not a Process failure) when
-    // it's not installed, rather than assuming /usr/bin/flatpak exists the
-    // way the pacman calls above safely can.
-    flatpakProcess.command = ["/bin/sh", "-c",
-      "test -x /usr/bin/flatpak && /usr/bin/flatpak list --app --columns=application,version || true"]
-    flatpakProcess.running = true
+    refreshInstalled()
     refreshTimer.start()
     refresh()
   }
@@ -1044,13 +1207,7 @@ Panel {
     running: false
     command: []
     stdout: StdioCollector { id: installedStdout; waitForEnd: true }
-    onExited: {
-      var map = ({})
-      var list = SentryModel.parsePackageList(installedStdout.text)
-      for (var i = 0; i < list.length; i++) map[list[i].name] = list[i].version
-      root.installedMap = map
-      root.enrichedRowsDebounce.restart()
-    }
+    onExited: root.applyInstalled(installedStdout.text)
   }
 
   // Foreign/AUR packages: `pacman -Qm` is the exact set Arch Security
@@ -1077,6 +1234,55 @@ Panel {
     onExited: {
       root.flatpakPackages = SentryModel.sortByName(SentryModel.parseFlatpakList(flatpakStdout.text))
     }
+  }
+
+  Process {
+    id: fixProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: fixStdout; waitForEnd: true }
+    onExited: function(exitCode) { root.applyFix(exitCode, fixStdout.text) }
+  }
+
+  // Any install, update or removal writes here, so patched items clear soon
+  // after an update instead of at the next scheduled check.
+  FileView {
+    path: "/var/log/pacman.log"
+    watchChanges: true
+    preload: false
+    printErrors: false
+    onFileChanged: pacmanDebounce.restart()
+  }
+
+  Timer {
+    id: pacmanDebounce
+    interval: 5000
+    repeat: false
+    onTriggered: root.refresh()
+  }
+
+  Process {
+    id: aurListProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: aurListStdout; waitForEnd: true }
+    onExited: function(exitCode) { root.applyAur(exitCode, aurListStdout.text) }
+  }
+
+  Process {
+    id: restartProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: restartStdout; waitForEnd: true }
+    onExited: function(exitCode) { root.applyRestart(exitCode, restartStdout.text) }
+  }
+
+  Process {
+    id: firmwareProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: firmwareStdout; waitForEnd: true }
+    onExited: function(exitCode) { root.applyFirmware(exitCode, firmwareStdout.text) }
   }
 
   Process {
@@ -1112,10 +1318,10 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.shieldGlyph
-    dimmed: !root.initialized || root.paused || (root.archEnabled && root.archParsed !== null && !SentryModel.sourceOk(root.archParsed))
+    dimmed: !root.initialized || root.paused || root.unknownState
     active: root.badgeVisible
     activeColor: root.urgent
-    tooltipText: root.summary
+    tooltipText: SentryModel.safeText(root.summary)
 
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) {
@@ -1127,7 +1333,7 @@ Panel {
 
     Rectangle {
       id: badge
-      visible: root.badgeVisible
+      visible: root.badgeVisible || root.unknownState
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.verticalCenter: parent.verticalCenter
       anchors.horizontalCenterOffset: button.opticalSize / 2 - Style.space(1)
@@ -1135,14 +1341,15 @@ Panel {
       height: badgeLabel.implicitHeight + Style.spaceReal(1)
       width: Math.max(height, badgeLabel.implicitWidth + Style.spaceReal(3))
       radius: height / 2
-      color: root.urgent
+      color: root.badgeVisible ? root.urgent : root.mutedColor
       border.width: 1
       border.color: Color.bar.background
 
       Text {
+        textFormat: Text.PlainText
         id: badgeLabel
         anchors.centerIn: parent
-        text: String(root.totalBadge)
+        text: (root.badgeVisible ? String(root.totalBadge) : "") + (root.unknownState ? "?" : "")
         color: Color.background
         font.family: root.fontFamily
         font.pixelSize: Math.max(7, Math.round(Style.font.caption * 0.78))
@@ -1218,6 +1425,7 @@ Panel {
             iconOpacity: 1
             iconComponent: Component {
               Text {
+                textFormat: Text.PlainText
                 text: root.shieldGlyph
                 color: root.badgeVisible ? root.urgent : root.foreground
                 font.family: root.fontFamily
@@ -1272,6 +1480,7 @@ Panel {
             Item { width: 1; height: 1 }
 
             Text {
+              textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: root.initialized ? ("checked " + root.lastUpdatedText) : ""
               color: root.dim
@@ -1293,6 +1502,9 @@ Panel {
             StatusPill { pillLabel: "GHSA"; pillState: root.ghsaStatusLabel }
             StatusPill { pillLabel: "KERNEL"; pillState: root.needrestartStatusLabel }
             StatusPill { pillLabel: "TRIVY"; pillState: root.trivyStatusLabel }
+            StatusPill { pillLabel: "AUR"; pillState: root.checkLabel(root.aurCheckEnabled, root.aurFetching, root.aurParsed) }
+            StatusPill { pillLabel: "RESTART"; pillState: root.checkLabel(root.restartCheckEnabled, root.restartFetching, root.restartParsed) }
+            StatusPill { pillLabel: "FIRMWARE"; pillState: root.checkLabel(root.firmwareCheckEnabled, root.firmwareFetching, root.firmwareParsed) }
           }
 
           // The "N AUR/Flatpak packages not tracked..." banner that used to
@@ -1301,11 +1513,32 @@ Panel {
           // both said the same thing twice.
 
           Text {
+            textFormat: Text.PlainText
             width: parent.width
             visible: root.kernelNeedsReboot
             wrapMode: Text.Wrap
             text: "Kernel updated since last boot — reboot to actually run it"
             color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            visible: text !== ""
+            wrapMode: Text.Wrap
+            text: {
+              var lines = []
+              if (root.badPackages.length > 0) lines.push("On Arch's list of tampered AUR packages: "
+                + root.badPackages.map(function(h) { return h.name + " (installed " + h.installed + ")" }).join(", "))
+              if (root.stalePrograms.length > 0) lines.push("Restart to finish updating: " + root.stalePrograms.join(", "))
+              if (root.firmwareUpdates.length > 0) lines.push("Firmware updates: "
+                + root.firmwareUpdates.map(function(u) { return u.name + " " + u.next }).join(", ") + " (run: fwupdmgr update)")
+              return lines.join("\n")
+            }
+            color: root.badPackages.length > 0 ? root.urgent : root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             font.bold: true
@@ -1404,6 +1637,7 @@ Panel {
                 spacing: Style.space(6)
 
                 Text {
+                  textFormat: Text.PlainText
                   anchors.verticalCenter: parent.verticalCenter
                   text: root.fixSummary.fixable + " of " + root.fixSummary.total
                     + " affected packages are cleared by running:"
@@ -1419,6 +1653,7 @@ Panel {
                 spacing: Style.space(6)
 
                 Text {
+                  textFormat: Text.PlainText
                   anchors.verticalCenter: parent.verticalCenter
                   text: "sudo pacman -Syu"
                   color: root.foreground
@@ -1470,6 +1705,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.archEnabled
               text: "Arch feed is disabled in settings"
@@ -1479,6 +1715,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.archEnabled && root.archParsed !== null && !SentryModel.sourceOk(root.archParsed)
               width: parent.width - Style.space(24)
@@ -1491,10 +1728,12 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.archEnabled && (root.archParsed === null || SentryModel.sourceOk(root.archParsed))
                 && systemList.count === 0 && root.initialized
-              text: !root.initialized ? "Loading…" : root.noMatchText("No affected advisories on your installed packages — you are up to date")
+              text: !root.initialized ? "Loading…" : root.archParsed && root.archParsed.failed > 0
+                ? root.archParsed.failed + " Arch entries were unreadable, so this result is incomplete" : root.noMatchText("No affected advisories on your installed packages — you are up to date")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1525,6 +1764,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.kevEnabled
               text: "KEV feed is disabled in settings"
@@ -1534,6 +1774,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.kevEnabled && root.kevParsed !== null && !SentryModel.sourceOk(root.kevParsed)
               width: parent.width - Style.space(24)
@@ -1546,6 +1787,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.kevEnabled && (root.kevParsed === null || SentryModel.sourceOk(root.kevParsed))
                 && kevList.count === 0 && root.initialized
@@ -1580,6 +1822,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.nvdEnabled
               text: "NVD feed is disabled in settings"
@@ -1589,6 +1832,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.nvdEnabled && root.nvdParsed !== null && !SentryModel.sourceOk(root.nvdParsed)
               width: parent.width - Style.space(24)
@@ -1601,6 +1845,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.nvdEnabled && (root.nvdParsed === null || SentryModel.sourceOk(root.nvdParsed))
                 && nvdList.count === 0 && root.initialized
@@ -1634,6 +1879,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.alertsEnabled
               text: "Alerts feed is disabled in settings"
@@ -1643,6 +1889,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.alertsEnabled && root.alertsParsed !== null && !SentryModel.sourceOk(root.alertsParsed)
               width: parent.width - Style.space(24)
@@ -1655,6 +1902,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.alertsEnabled && (root.alertsParsed === null || SentryModel.sourceOk(root.alertsParsed))
                 && alertsList.count === 0 && root.initialized
@@ -1681,6 +1929,7 @@ Panel {
               spacing: Style.space(6)
 
               Text {
+                textFormat: Text.PlainText
                 id: aurHeader
                 width: parent.width
                 wrapMode: Text.Wrap
@@ -1706,6 +1955,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.foreignFiltered.length === 0
               text: root.foreignCount === 0 ? "No AUR or Flatpak packages installed" : root.noMatchText("")
@@ -1739,6 +1989,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.osvEnabled
               text: "OSV feed is disabled in settings"
@@ -1748,6 +1999,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.osvEnabled && root.osvParsed !== null && !SentryModel.sourceOk(root.osvParsed)
               width: parent.width - Style.space(24)
@@ -1760,6 +2012,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.osvEnabled && (root.osvParsed === null || SentryModel.sourceOk(root.osvParsed))
                 && osvList.count === 0 && root.initialized
@@ -1767,7 +2020,9 @@ Panel {
               horizontalAlignment: Text.AlignHCenter
               text: !root.initialized
                 ? "Loading…"
-                : root.noMatchText("No vulnerabilities found in your global pip/npm/cargo/go packages")
+                : root.osvParsed && root.osvParsed.failed > 0
+                  ? root.osvParsed.failed + " of " + root.osvParsed.scanned + " packages could not be checked"
+                  : root.noMatchText("No vulnerabilities found in your global pip/npm/cargo/go packages")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1799,6 +2054,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: !root.trivyEnabled
               text: "Container scanning is disabled in settings"
@@ -1808,6 +2064,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.trivyEnabled && root.trivyParsed !== null && !SentryModel.sourceOk(root.trivyParsed)
               width: parent.width - Style.space(24)
@@ -1820,12 +2077,13 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.trivyEnabled && root.trivyParsed !== null && SentryModel.sourceOk(root.trivyParsed)
                 && root.trivyParsed.available === false && trivyList.count === 0
               width: parent.width - Style.space(24)
               horizontalAlignment: Text.AlignHCenter
-              text: root.noMatchText("Trivy isn't installed — install it to scan local Docker/Podman images")
+              text: root.noMatchText("Trivy isn't installed. To scan your container images, run: omarchy pkg add trivy")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1833,6 +2091,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.trivyEnabled && root.trivyParsed !== null && SentryModel.sourceOk(root.trivyParsed)
                 && root.trivyParsed.available === true && root.trivyParsed.scanned === 0 && trivyList.count === 0
@@ -1846,6 +2105,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               visible: root.trivyEnabled && root.trivyParsed !== null && SentryModel.sourceOk(root.trivyParsed)
                 && root.trivyParsed.available === true && root.trivyParsed.scanned > 0
@@ -1854,7 +2114,9 @@ Panel {
               horizontalAlignment: Text.AlignHCenter
               text: !root.initialized
                 ? "Loading…"
-                : root.noMatchText("No High/Critical vulnerabilities found in " + root.trivyParsed.scanned + " scanned image" + (root.trivyParsed.scanned === 1 ? "" : "s"))
+                : root.trivyParsed.failed > 0
+                  ? root.trivyParsed.failed + " of " + root.trivyParsed.total + " images were not checked; no High/Critical problems in the rest"
+                  : root.noMatchText("No High/Critical vulnerabilities found in " + root.trivyParsed.scanned + " scanned image" + (root.trivyParsed.scanned === 1 ? "" : "s"))
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -1881,6 +2143,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: root.paused ? "Sentry paused" : ("Refresh every " + Math.round(root.refreshIntervalMs / 60000) + " min · "
                 + "threshold " + root.severityThreshold + " · " + "cooldown "
@@ -1897,6 +2160,7 @@ Panel {
             visible: root.dismissedCount > 0
 
             Text {
+              textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: root.dismissedCount + " dismissed"
               color: root.dim
@@ -1935,6 +2199,7 @@ Panel {
             spacing: Style.space(6)
 
             Text {
+              textFormat: Text.PlainText
               width: parent.width - reportButton.implicitWidth - closeButton.implicitWidth - Style.space(12)
               anchors.verticalCenter: parent.verticalCenter
               text: root.cveDetailTitle
@@ -1975,6 +2240,7 @@ Panel {
             spacing: Style.space(4)
 
             Text {
+              textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.Wrap
               text: fixSection.visible
@@ -1987,6 +2253,7 @@ Panel {
             }
 
             Text {
+              textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.Wrap
               text: "Arch doesn't support upgrading a single package in isolation — this runs a full system update."
@@ -2000,6 +2267,7 @@ Panel {
               spacing: Style.space(6)
 
               Text {
+                textFormat: Text.PlainText
                 anchors.verticalCenter: parent.verticalCenter
                 text: fixSection.visible ? root.cveDetailFix.command : ""
                 color: root.foreground
@@ -2042,6 +2310,7 @@ Panel {
             boundsBehavior: Flickable.StopAtBounds
 
             Text {
+              textFormat: Text.PlainText
               id: detailText
               width: parent.width
               text: root.cveDetailText
@@ -2074,12 +2343,13 @@ Panel {
         : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3))
 
     Text {
+      textFormat: Text.PlainText
       id: pillText
       anchors.centerIn: parent
       text: parent.pillLabel + " · " + parent.pillState
       color: parent.pillState === "ok" ? "#4cc38a"
         : (parent.pillState === "error" ? root.urgent
-          : (parent.pillState === "syncing" ? "#ffb020" : root.dim))
+          : (parent.pillState === "syncing" || parent.pillState === "stale" || parent.pillState === "reboot" || parent.pillState === "partial" ? "#ffb020" : root.dim))
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: true
@@ -2105,6 +2375,7 @@ Panel {
     MouseArea { anchors.fill: parent; onClicked: parent.clicked() }
 
     Text {
+      textFormat: Text.PlainText
       id: tabBtnLabel
       anchors.centerIn: parent
       text: parent.tabLabel
@@ -2142,6 +2413,7 @@ Panel {
   // id; hidden entirely (via `visible`, set by the caller) where there's
   // nothing to watch.
   component WatchStar: Text {
+    textFormat: Text.PlainText
     id: watchStar
     property bool watched: false
     signal toggled()
@@ -2163,6 +2435,7 @@ Panel {
   // as a non-issue for their setup, without touching the global severity
   // threshold. Distinct from WatchStar, which pins a row to always show.
   component DismissButton: Text {
+    textFormat: Text.PlainText
     id: dismissButton
     signal toggled()
 
@@ -2197,6 +2470,7 @@ Panel {
     opacity: 0.9
 
     Text {
+      textFormat: Text.PlainText
       id: epssBadgeText
       anchors.centerIn: parent
       text: SentryModel.epssLabel(epssValue)
@@ -2216,6 +2490,7 @@ Panel {
     color: "#e5484d"
 
     Text {
+      textFormat: Text.PlainText
       id: exploitTagText
       anchors.centerIn: parent
       text: "EXPLOIT"
@@ -2240,6 +2515,7 @@ Panel {
     color: root.riskColor(risk.tier)
 
     Text {
+      textFormat: Text.PlainText
       id: riskBadgeText
       anchors.centerIn: parent
       text: riskBadge.risk.tier + " RISK"
@@ -2271,6 +2547,7 @@ Panel {
     color: "#f76b15"
 
     Text {
+      textFormat: Text.PlainText
       id: installedTagText
       anchors.centerIn: parent
       text: "INSTALLED"
@@ -2321,6 +2598,7 @@ Panel {
         spacing: Style.space(8)
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width - archSevLabel.implicitWidth - archRiskBadge.implicitWidth - archEdbTag.implicitWidth - archEpssBadge.implicitWidth - archWatchStar.implicitWidth - archDismissButton.implicitWidth - Style.space(28)
           elide: Text.ElideRight
           text: modelData.id
@@ -2331,6 +2609,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           id: archSevLabel
           anchors.verticalCenter: parent.verticalCenter
           text: modelData.severity
@@ -2373,6 +2652,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.packages
@@ -2382,11 +2662,13 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: {
           var parts = []
-          if (modelData.unfixed) parts.push("no fix released")
+          if (modelData.unconfirmed) parts.push("unconfirmed: yours is newer than " + modelData.lastAffected + ", no fix recorded")
+          else if (modelData.unfixed) parts.push("no fix released")
           else if (modelData.fixed) parts.push("fix " + modelData.fixed)
           if (modelData.typeName) parts.push(modelData.typeName)
           if (modelData.date) parts.push(SentryModel.shortDate(modelData.date))
@@ -2439,6 +2721,7 @@ Panel {
         spacing: Style.space(6)
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width - kevRansomLabel.implicitWidth - kevRiskBadge.implicitWidth - kevInstalledTag.implicitWidth - kevEpssBadge.implicitWidth - kevEdbTag.implicitWidth - kevWatchStar.implicitWidth - kevDismissButton.implicitWidth - Style.space(24)
           elide: Text.ElideRight
           text: modelData.id
@@ -2449,6 +2732,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           id: kevRansomLabel
           anchors.verticalCenter: parent.verticalCenter
           visible: modelData.ransomware
@@ -2498,6 +2782,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: {
@@ -2512,6 +2797,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: {
@@ -2567,6 +2853,7 @@ Panel {
         spacing: Style.space(8)
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width - nvdSevLabel.implicitWidth - nvdRiskBadge.implicitWidth - nvdScoreLabel.implicitWidth - nvdEpssBadge.implicitWidth - nvdEdbTag.implicitWidth - nvdWatchStar.implicitWidth - nvdDismissButton.implicitWidth - Style.space(28)
           elide: Text.ElideRight
           text: modelData.id
@@ -2577,6 +2864,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           id: nvdSevLabel
           anchors.verticalCenter: parent.verticalCenter
           text: modelData.severity
@@ -2593,6 +2881,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           id: nvdScoreLabel
           anchors.verticalCenter: parent.verticalCenter
           visible: modelData.score !== null
@@ -2629,6 +2918,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: (modelData.description || "").slice(0, 100)
@@ -2638,6 +2928,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.date ? SentryModel.shortDate(modelData.date) : ""
@@ -2688,6 +2979,7 @@ Panel {
         spacing: Style.space(8)
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width - osvSevLabel.implicitWidth - osvRiskBadge.implicitWidth - osvEpssBadge.implicitWidth - osvEdbTag.implicitWidth - osvWatchStar.implicitWidth - osvDismissButton.implicitWidth - Style.space(24)
           elide: Text.ElideRight
           text: modelData.ecosystem + " · " + modelData.packages + " " + modelData.version
@@ -2698,6 +2990,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           id: osvSevLabel
           anchors.verticalCenter: parent.verticalCenter
           text: modelData.severity
@@ -2740,6 +3033,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.id + (modelData.description ? " — " + modelData.description : "")
@@ -2794,6 +3088,7 @@ Panel {
       spacing: Style.space(1)
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.title || modelData.id
@@ -2804,6 +3099,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.link ? modelData.link.replace(/^https?:\/\//, "").slice(0, 60) : ""
@@ -2813,6 +3109,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         elide: Text.ElideRight
         text: modelData.date ? SentryModel.timeAgo(modelData.date, Date.now()) : ""
@@ -2839,6 +3136,7 @@ Panel {
       spacing: Style.space(8)
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width - aurSourceLabel.implicitWidth - aurVersionLabel.implicitWidth - Style.space(16)
         elide: Text.ElideRight
         text: modelData.name
@@ -2849,6 +3147,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         id: aurSourceLabel
         anchors.verticalCenter: parent.verticalCenter
         text: modelData.source || ""
@@ -2859,6 +3158,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         id: aurVersionLabel
         anchors.verticalCenter: parent.verticalCenter
         text: modelData.version

@@ -68,7 +68,10 @@
       "digestIntervalDays": 7,
       "dndEnabled": false,
       "dndStart": "22:00",
-      "dndEnd": "07:00"
+      "dndEnd": "07:00",
+      "aurCheckEnabled": true,
+      "restartCheckEnabled": true,
+      "firmwareCheckEnabled": true
     },
     "schema": [
       {
@@ -173,7 +176,7 @@
       {
         "key": "notifyCooldownMin",
         "type": "integer",
-        "label": "Minutes before an item is re-notified",
+        "label": "Minutes an item must be gone before it can re-notify",
         "min": 5,
         "max": 1440,
         "step": 5,
@@ -253,6 +256,24 @@
         "type": "string",
         "label": "Do-not-disturb end time (HH:MM)",
         "defaultValue": "07:00"
+      },
+      {
+        "key": "aurCheckEnabled",
+        "type": "boolean",
+        "label": "Check installed AUR packages against Arch's tampered-package list",
+        "defaultValue": true
+      },
+      {
+        "key": "restartCheckEnabled",
+        "type": "boolean",
+        "label": "List programs that need a restart after an update",
+        "defaultValue": true
+      },
+      {
+        "key": "firmwareCheckEnabled",
+        "type": "boolean",
+        "label": "Check for firmware updates (via fwupd)",
+        "defaultValue": true
       }
     ]
   }

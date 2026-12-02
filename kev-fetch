@@ -45,6 +45,7 @@ needs_refresh() {
   (( age >= TTL ))
 }
 
+stale=false
 if [[ ${1:-} == --force ]] || needs_refresh; then
   tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
   if "$SENTRY_BIN_CURL" -fsSL --max-time 25 --max-filesize "$MAX_BYTES" \
@@ -62,6 +63,8 @@ if [[ ${1:-} == --force ]] || needs_refresh; then
       "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
     else
       "$SENTRY_BIN_RM" -f "$tmp"
+      sentry_stale_cache_usable "$CACHE_FILE" || die "CISA KEV catalog is unreachable"
+      stale=true
     fi
   fi
 fi
@@ -97,5 +100,6 @@ out=$("$SENTRY_BIN_JQ" -c --arg cutoff "$cutoff" \
 
 [[ -n $out ]] || die "CISA KEV catalog returned unparseable data"
 
-printf '%s' "$out" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
-  '{ok:true, source:"kev", count:length, checkedAt:$checked, vulnerabilities:.}'
+printf '%s' "$out" | "$SENTRY_BIN_JQ" -c --arg checked "$(sentry_file_time "$CACHE_FILE")" \
+  --argjson stale "$stale" \
+  '{ok:true, source:"kev", count:length, checkedAt:$checked, vulnerabilities:., stale:$stale}'

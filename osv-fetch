@@ -41,7 +41,9 @@ die() {
 
 sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
 
-if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
+stale=false
+if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
+   ! "$SENTRY_BIN_JQ" -e '(.failed // 0) == 0' "$CACHE_FILE" >/dev/null 2>&1; then
   tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
 
   # Each entry: "ecosystem\x1fname\x1fversion". Built up across whichever
@@ -65,6 +67,33 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
     done < <("$npm_bin" ls -g --depth=0 --json 2>/dev/null |
       "$SENTRY_BIN_JQ" -r '(.dependencies // {}) | to_entries[]? | [.key, (.value.version // "")] | @tsv' 2>/dev/null)
   fi
+
+  # --- mise-managed Node and Python ------------------------------------------
+  # mise keeps each runtime under the user's home, so the fixed paths above
+  # miss it. Package metadata is read straight from disk; nothing in those
+  # folders is run. Symlinked aliases ("latest", "26") are skipped so each
+  # real install is read once.
+  mise_dir="${SENTRY_TEST_MISE_DIR:-$HOME/.local/share/mise/installs}"
+  for d in "$mise_dir"/node/*/; do
+    d=${d%/}
+    [[ -d $d && ! -L $d ]] || continue
+    for pj in "$d"/lib/node_modules/*/package.json "$d"/lib/node_modules/@*/*/package.json; do
+      [[ -f $pj ]] || continue
+      IFS=$'\t' read -r name version < <("$SENTRY_BIN_JQ" -r '[(.name // ""), (.version // "")] | @tsv' "$pj" 2>/dev/null)
+      [[ -n $name && -n $version ]] && packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
+      name="" version=""
+    done
+  done
+  for d in "$mise_dir"/python/*/; do
+    d=${d%/}
+    [[ -d $d && ! -L $d ]] || continue
+    for meta in "$d"/lib/python3*/site-packages/*.dist-info/METADATA; do
+      [[ -f $meta ]] || continue
+      name=$("$SENTRY_BIN_GREP" -m1 '^Name: ' "$meta") && name=${name#Name: }
+      version=$("$SENTRY_BIN_GREP" -m1 '^Version: ' "$meta") && version=${version#Version: }
+      [[ -n $name && -n $version ]] && packages+=("PyPI"$'\x1f'"${name%$'\r'}"$'\x1f'"${version%$'\r'}")
+    done
+  done
 
   # --- cargo (crates.io) -------------------------------------------------------
   if cargo_bin=$(sentry_find_optional_bin "${SENTRY_TEST_CARGO:-}" \
@@ -102,6 +131,7 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
 
   scanned=${#packages[@]}
   findings_ndjson=""
+  failed=0
 
   for entry in "${packages[@]:-}"; do
     [[ -n $entry ]] || continue
@@ -114,7 +144,15 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
     resp=$("$SENTRY_BIN_CURL" -fsSL --max-time 10 --max-filesize "$MAX_BYTES" \
       "${SENTRY_CURL_HTTPS_ONLY[@]}" \
       -A "$UA" -H "Content-Type: application/json" -d "$req_body" "$QUERY_URL" 2>/dev/null)
-    [[ -n $resp ]] || continue
+    # A clean package is answered with {}; anything but an object is a failure.
+    if [[ -z $resp ]] || ! printf '%s' "$resp" | "$SENTRY_BIN_JQ" -e 'type=="object"' >/dev/null 2>&1; then
+      failed=$((failed + 1))
+      # Nothing has worked after 5 tries: offline, so don't wait on the rest.
+      (( failed >= 5 && failed == ${attempted:-0} + 1 )) && { failed=$scanned; break; }
+      attempted=$(( ${attempted:-0} + 1 ))
+      continue
+    fi
+    attempted=$(( ${attempted:-0} + 1 ))
 
     batch=$(printf '%s' "$resp" | "$SENTRY_BIN_JQ" -c --arg eco "$eco" --arg name "$name" --arg ver "$ver" '
       [.vulns[]? | {
@@ -130,14 +168,21 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
     [[ -n $batch ]] && findings_ndjson+="$batch"$'\n'
   done
 
+  if (( scanned > 0 && failed == scanned )); then
+    "$SENTRY_BIN_RM" -f "$tmp"
+    sentry_stale_cache_usable "$CACHE_FILE" || die "OSV.dev is unreachable"
+    stale=true
+  else
   all=$(printf '%s' "$findings_ndjson" | "$SENTRY_BIN_JQ" -cs 'add // []' 2>/dev/null)
   [[ -n $all ]] || all="[]"
 
   printf '%s' "$all" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
-    --argjson scanned "$scanned" \
-    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, findings:.}' > "$tmp" 2>/dev/null
+    --argjson scanned "$scanned" --argjson failed "$failed" \
+    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, findings:.}' > "$tmp" 2>/dev/null
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
+  # A partial scan is shown now but retried at the next refresh.
+  fi
 fi
 
 [[ -s $CACHE_FILE ]] || die "OSV scan produced no cache"
@@ -146,4 +191,4 @@ sentry_safe_regular_file "$CACHE_FILE" || die "cache file is not safe to read"
 "$SENTRY_BIN_JQ" -e 'type=="object" and (.findings | type=="array")' "$CACHE_FILE" >/dev/null 2>&1 ||
   die "OSV cache contains unparseable data"
 
-"$SENTRY_BIN_CAT" "$CACHE_FILE"
+"$SENTRY_BIN_JQ" -c --argjson stale "$stale" '. + {stale:$stale}' "$CACHE_FILE"

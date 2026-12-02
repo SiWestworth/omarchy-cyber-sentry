@@ -47,22 +47,20 @@ needs_refresh() {
   (( age >= TTL ))
 }
 
+stale=false
 if [[ ${1:-} == "--force" ]] || needs_refresh; then
+  fetched=0
   tmp=$(mktmp)
   if "$SENTRY_BIN_CURL" -fsSL --max-time 25 --max-filesize "$MAX_BYTES" \
        "${SENTRY_CURL_HTTPS_ONLY[@]}" \
        -A "$UA" "$URL" -o "$tmp" 2>/dev/null; then
-    # Reject outright rather than parse: a real RSS feed never declares a
-    # DOCTYPE, and xmlstarlet/xmllint resolve local file:// external
-    # entities by default regardless of any --net-style flag (--net only
-    # gates network fetches) — confirmed empirically, not assumed. A
-    # compromised or hijacked feed could otherwise disclose local files
-    # into the extracted title/link text. Checked before well-formedness
-    # so a malicious payload never reaches xmllint/xmlstarlet at all.
-    if "$SENTRY_BIN_GREP" -qi '<!DOCTYPE' "$tmp"; then
+    # Rejected before any XML parser sees it: parsers here load local files
+    # named in a DOCTYPE.
+    if ! sentry_xml_is_plain "$tmp"; then
       "$SENTRY_BIN_RM" -f "$tmp"
-    elif "$SENTRY_BIN_XMLLINT" --noout "$tmp" 2>/dev/null; then
+    elif "$SENTRY_BIN_XMLLINT" --nonet --noout "$tmp" 2>/dev/null; then
       "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
+      fetched=1
     else
       "$SENTRY_BIN_RM" -f "$tmp"
     fi
@@ -73,7 +71,10 @@ if [[ ${1:-} == "--force" ]] || needs_refresh; then
   # Parse XML to JSON. The NCSC RSS has multi-line <description> blocks
   # that break field-separator approaches, so we extract each field
   # separately with xmlstarlet and zip them together with paste.
-  if sentry_safe_regular_file "$CACHE_FILE"; then
+  if (( ! fetched )); then
+    sentry_stale_cache_usable "$JSON_CACHE" || die "NCSC-NL advisory feed is unreachable"
+    stale=true
+  elif sentry_safe_regular_file "$CACHE_FILE"; then
     cutoff=$("$SENTRY_BIN_DATE" -u -d "$DAYS days ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null || \
              "$SENTRY_BIN_DATE" -u -v-"${DAYS}"d +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo "")
 
@@ -83,11 +84,11 @@ if [[ ${1:-} == "--force" ]] || needs_refresh; then
     json_tmp=$(mktmp)
 
     # Extract each field into separate newline-delimited files
-    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "title" -n "$CACHE_FILE" 2>/dev/null \
+    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "normalize-space(title)" -n "$CACHE_FILE" 2>/dev/null \
       | "$SENTRY_BIN_SED" 's/^  *//' > "$titles_tmp"
-    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "link" -n "$CACHE_FILE" 2>/dev/null \
+    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "normalize-space(link)" -n "$CACHE_FILE" 2>/dev/null \
       | "$SENTRY_BIN_SED" 's/^  *//' > "$links_tmp"
-    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "pubDate" -n "$CACHE_FILE" 2>/dev/null \
+    "$SENTRY_BIN_XMLSTARLET" sel -t -m "//item" -v "normalize-space(pubDate)" -n "$CACHE_FILE" 2>/dev/null \
       | "$SENTRY_BIN_SED" 's/^  *//' > "$dates_tmp"
 
     # Combine fields: paste joins by \t, jq splits and builds JSON
@@ -125,4 +126,4 @@ fi
 [[ -s $JSON_CACHE ]] || die "NCSC-NL advisory feed is unavailable or unparseable"
 sentry_safe_regular_file "$JSON_CACHE" || die "cache file is not safe to read"
 
-"$SENTRY_BIN_CAT" "$JSON_CACHE"
+"$SENTRY_BIN_JQ" -c --argjson stale "$stale" '. + {stale:$stale}' "$JSON_CACHE"

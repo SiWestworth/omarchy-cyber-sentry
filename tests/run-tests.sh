@@ -95,6 +95,8 @@ t "advisory with no fixed version but Vulnerable status flags package" \
   jq -e '.advisories[] | select(.name == "AVG-OPEN") | .unfixed == true' <<<"$arch_json"
 t "open advisory with installed past the affected version is excluded" \
   jq -e 'all(.advisories[]; .name != "AVG-PAST")' <<<"$arch_json"
+t "open advisory past the affected version is listed as unconfirmed" \
+  jq -e '(.unconfirmed | length) == 1 and .unconfirmed[0].name == "AVG-PAST" and .unconfirmed[0].packages == "mypkg=1.0-1"' <<<"$arch_json"
 t "advisory marked Not affected is excluded" \
   jq -e 'all(.advisories[]; .name != "AVG-NOTAFECTED")' <<<"$arch_json"
 t "epoch-aware: newer epoch is not affected" \
@@ -183,6 +185,29 @@ model_test=$(node -e "
   mod.installMerge(iRows2, {'big-package':'1.0'});
   const installed2 = iRows2[0].installed;
 
+  const kmRow = (v, p) => mod.kevRow({cveID:'CVE-1', vendorProject:v, product:p});
+  const kmRows = [kmRow('Microsoft','Windows'), kmRow('Plex','Media Server'), kmRow('Sudo','Sudo'), kmRow('Linux','Kernel'), kmRow('Mozilla','Firefox and Thunderbird'), kmRow('FreeType','FreeType')];
+  mod.installMerge(kmRows, {'kwindowsystem':'1','perplexity':'1','sudo':'1','linux':'1','firefox':'1','freetype2':'1'});
+  const kevMatches = kmRows.map(r => r.installed).join(',');
+  const ucRows = mod.buildRows({advisories:[],unconfirmed:[{name:'AVG-U',severity:'High',unconfirmed:true,unfixed:true}]});
+  const ucSplit = mod.archRows(ucRows).length + '/' + mod.unconfirmedRows(ucRows).length + '/' + mod.fixableSummary(ucRows).total;
+  const fmRows = mod.buildRows({advisories:[],unconfirmed:[{name:'A',unconfirmed:true,packages:'p=1',cves:['CVE-1','CVE-2'],lastAffected:'0.9'}]});
+  const fmPart = mod.fixMerge(fmRows, {ok:true,fixed:{'CVE-1|p':{}}}).length;
+  const fmAll = mod.fixMerge(fmRows, {ok:true,fixed:{'CVE-1|p':{},'CVE-2|p':{}}}).length;
+  const fmKev = [kmRow('Sudo','Sudo')]; mod.installMerge(fmKev, {'sudo':'1'});
+  const fmArgs = mod.fixArgs(fmRows.concat(fmKev)).join(' ');
+  mod.fixMerge(fmKev, {ok:true,fixed:{'CVE-1|sudo':{}}});
+  const fixMerged = fmPart + '/' + fmAll + '/' + fmKev[0].installed + '/' + fmArgs;
+  let crashes = 0;
+  for (const b of [null, 0, 'x', [], {}, {advisories:5}, {advisories:[null,1,'x',[]]}, {advisories:[],unconfirmed:[null]}, {vulnerabilities:[null]}, {cves:[null]}, {findings:[null]}, {findings:[{aliases:5}]}]) {
+    for (let i = 0; i < 7; i++) {
+      const a = Array(7).fill(null); a[i] = b;
+      try { const r = mod.buildRows(...a); mod.installMerge(r, {sudo:'1'}); mod.fixArgs(r); mod.sortBySeverity(r); mod.affectedCount(b, 'Low'); r.forEach(x => { mod.riskScore(x); mod.notificationText(x); }); } catch (e) { crashes++; }
+    }
+  }
+  const safeOut = mod.safeText('<img src=\"x\">A & B') + '|' + mod.safeText(null) + '|' + mod.safeText('abcdef', 3);
+  const states = [{ok:false},{ok:true,stale:true},{ok:true,failed:1},{ok:true}].map(mod.sourceState).join(',');
+
   // --- kevRecentFilter ---
   var today = new Date().toISOString().slice(0,10);
   var oldDate = '2020-01-01';
@@ -195,6 +220,18 @@ model_test=$(node -e "
   mod.markAllSeen(markRows, notif1, 1000);
   const seen1 = notif1['X'] === 1000;
   const seen2 = notif1['Y'] === 1000;
+
+  // --- newNotifiable ---
+  const hour = 3600000;
+  const nn = {'OLD':1000, 'GONE':1000};
+  // Still present at last successful fetch (seen == prevSeenAt): no repeat.
+  const nnStill = mod.newNotifiable([{id:'OLD'}], {'OLD':5*hour}, 5*hour, hour).length;
+  // Never seen before: notifies.
+  const nnNew = mod.newNotifiable([{id:'NEW'}], nn, 5*hour, hour).map(r => r.id).join(',');
+  // Missing from fetches for >= cooldown, then back: notifies again.
+  const nnBack = mod.newNotifiable([{id:'GONE'}], nn, 1000 + 2*hour, hour).length;
+  // prevSeenAt unknown (shell reload): only unseen ids notify.
+  const nnReload = mod.newNotifiable([{id:'OLD'},{id:'NEW'}], nn, 0, hour).map(r => r.id).join(',');
 
   // --- epssColor/epssLabel ---
   const ec1 = mod.epssColor('0.95');
@@ -393,6 +430,7 @@ model_test=$(node -e "
     installed3: installed1, installed4: installed2,
     recentCount: recent.length,
     seen1: seen1, seen2: seen2,
+    nnStill: nnStill, nnNew: nnNew, nnBack: nnBack, nnReload: nnReload,
     ec1: ec1, ec2: ec2, el1: el1, el2: el2,
     nvdType: nvdType, nvdScore: nvdScore,
     alertType: alertType,
@@ -435,9 +473,10 @@ model_test=$(node -e "
     dndBadInput: dndBadInput,
     osvType: osvType, osvCve: osvCve, osvNoAliasCve: osvNoAliasCve,
     isArrayLikeRealArray: isArrayLikeRealArray, duckTypedCve: duckTypedCve, duckTypedExploit: duckTypedExploit,
+    kevMatches: kevMatches, ucSplit: ucSplit, safeOut: safeOut, crashes: crashes, states: states, fixMerged: fixMerged,
     fixSumFixable: fixSum.fixable, fixSumTotal: fixSum.total
   }));
-" "$(dirname "$0")/../SentryModel.js" 2>/dev/null)
+" "$ROOT/SentryModel.js" 2>/dev/null)
 
 if [[ -n $model_test ]]; then
   t "SentryModel.kevRow: ransomware Known=true" \
@@ -456,10 +495,29 @@ if [[ -n $model_test ]]; then
     jq -e '.installed3 == true' <<<"$model_test"
   t "SentryModel.installMerge: no false positive on short vendor" \
     jq -e '.installed4 == false' <<<"$model_test"
+  t "SentryModel.installMerge: whole-name matches only" \
+    jq -e '.kevMatches == "false,false,true,true,true,true"' <<<"$model_test"
+  t "SentryModel: unconfirmed rows stay out of notifications and fix counts" \
+    jq -e '.ucSplit == "0/1/0"' <<<"$model_test"
+  t "SentryModel.fixMerge: a row goes only when every CVE is patched" \
+    jq -e '.fixMerged == "1/0/false/CVE-1:p:0.9 CVE-2:p:0.9 CVE-1:sudo"' <<<"$model_test"
+  t "SentryModel: bad feed entries never crash the panel data" jq -e '.crashes == 0' <<<"$model_test"
+  t "SentryModel.safeText: no markup survives, length is limited" \
+    jq -e '(.safeOut | test("[<>]") | not) and (.safeOut | endswith("||abc"))' <<<"$model_test"
+  t "SentryModel.sourceState: error, stale, partial, ok" \
+    jq -e '.states == "error,stale,partial,ok"' <<<"$model_test"
   t "SentryModel.kevRecentFilter: excludes old entries" \
     jq -e '.recentCount == 1' <<<"$model_test"
   t "SentryModel.markAllSeen: marks all ids" \
     jq -e '.seen1 == true and .seen2 == true' <<<"$model_test"
+  t "SentryModel.newNotifiable: still-present item not re-notified" \
+    jq -e '.nnStill == 0' <<<"$model_test"
+  t "SentryModel.newNotifiable: unseen item notifies" \
+    jq -e '.nnNew == "NEW"' <<<"$model_test"
+  t "SentryModel.newNotifiable: item back after cooldown gap notifies" \
+    jq -e '.nnBack == 1' <<<"$model_test"
+  t "SentryModel.newNotifiable: after reload only unseen ids notify" \
+    jq -e '.nnReload == "NEW"' <<<"$model_test"
   t "SentryModel.epssColor: red for >= 0.9" \
     jq -e '.ec1 == "#e5484d"' <<<"$model_test"
   t "SentryModel.epssColor: empty for 0" \
@@ -618,6 +676,8 @@ if [[ -n $model_test ]]; then
     jq -e '.dndOvernightOut == false' <<<"$model_test"
   t "SentryModel.isWithinDnd: malformed time input fails open (false)" \
     jq -e '.dndBadInput == false' <<<"$model_test"
+elif command -v node >/dev/null; then
+  t "SentryModel.js tests run without crashing" false
 else
   echo "  SKIP  SentryModel.js (node unavailable)"
 fi
@@ -690,6 +750,7 @@ export SENTRY_TEST_NPM="$env4/bin/fake-npm"
 export SENTRY_TEST_PIP=/nonexistent
 export SENTRY_TEST_CARGO=/nonexistent
 export SENTRY_TEST_GO=/nonexistent
+export SENTRY_TEST_MISE_DIR=/nonexistent
 
 osv_out=$(./osv-fetch --force 2>&1)
 osv_json=$(jq -c . <<<"$osv_out" 2>/dev/null || echo "{}")
@@ -713,13 +774,37 @@ export SENTRY_TEST_NPM=/nonexistent
 export SENTRY_TEST_PIP=/nonexistent
 export SENTRY_TEST_CARGO=/nonexistent
 export SENTRY_TEST_GO=/nonexistent
+export SENTRY_TEST_MISE_DIR=/nonexistent
 
 osv_empty_out=$(./osv-fetch --force 2>&1)
 osv_empty_json=$(jq -c . <<<"$osv_empty_out" 2>/dev/null || echo "{}")
 t "osv-fetch with no ecosystem tools present is ok:true with 0 scanned, not an error" \
   jq -e '.ok == true and .scanned == 0 and .count == 0' <<<"$osv_empty_json"
 
-unset SENTRY_TEST_NPM SENTRY_TEST_PIP SENTRY_TEST_CARGO SENTRY_TEST_GO
+# mise-managed installs are read from disk; alias symlinks are not re-read.
+env5b=$(new_env)
+mkdir -p "$env5b/cache" "$env5b/mise/node/1.0.0/lib/node_modules/lodash" \
+  "$env5b/mise/python/3.0.0/lib/python3.0/site-packages/requests-2.0.0.dist-info"
+echo '{"name":"lodash","version":"4.17.15"}' >"$env5b/mise/node/1.0.0/lib/node_modules/lodash/package.json"
+printf 'Metadata-Version: 2.1\nName: requests\nVersion: 2.0.0\n' >"$env5b/mise/python/3.0.0/lib/python3.0/site-packages/requests-2.0.0.dist-info/METADATA"
+ln -s 1.0.0 "$env5b/mise/node/latest"
+export XDG_RUNTIME_DIR="$env5b/cache"
+export SENTRY_TEST_MISE_DIR="$env5b/mise"
+osv_mise=$(./osv-fetch --force 2>/dev/null)
+t "osv-fetch scans mise packages once each" jq -e '.scanned == 2' <<<"$osv_mise"
+
+# Offline must be an error when nothing is saved, or marked stale when it is.
+export https_proxy=http://127.0.0.1:9
+osv_stale=$(./osv-fetch --force 2>/dev/null)
+t "osv-fetch offline with saved data is marked stale" jq -e '.ok == true and .stale == true' <<<"$osv_stale"
+for src in osv ghsa nvd arch kev alerts; do
+  env5c=$(new_env); export XDG_RUNTIME_DIR="$env5c"
+  off=$(./$src-fetch 2>/dev/null)
+  t "$src-fetch offline with nothing saved is an error" jq -e '.ok == false' <<<"$off"
+done
+unset https_proxy
+
+unset SENTRY_TEST_NPM SENTRY_TEST_PIP SENTRY_TEST_CARGO SENTRY_TEST_GO SENTRY_TEST_MISE_DIR
 export XDG_RUNTIME_DIR="$old_runtime"
 
 echo
@@ -757,8 +842,28 @@ export XDG_RUNTIME_DIR="$env7/cache"
 # the actual candidate-path lookup finding nothing, not just a forced case.
 nr_absent_out=$(./needrestart-fetch --force 2>&1)
 nr_absent_json=$(jq -c . <<<"$nr_absent_out" 2>/dev/null || echo "{}")
-t "needrestart-fetch: ok:true and available:false when the tool isn't installed" \
-  jq -e '.ok == true and .available == false and .kernelStatus == "unknown"' <<<"$nr_absent_json"
+t "kernel check works without needrestart installed" \
+  jq -e '.ok == true and .available == true and (.kernelStatus == "current" or .kernelStatus == "outdated")' <<<"$nr_absent_json"
+
+mkdir -p "$env7/mod/1.0-arch1-1" "$env7/mod/2.0-1-other"
+echo linux >"$env7/mod/1.0-arch1-1/pkgbase"; echo linux-other >"$env7/mod/2.0-1-other/pkgbase"
+touch "$env7/mod/1.0-arch1-1/vmlinuz" "$env7/mod/2.0-1-other/vmlinuz"; echo 1.0-arch1-1 >"$env7/rel"
+kstat() { SENTRY_TEST_OSRELEASE="$env7/rel" SENTRY_TEST_MODULES="$env7/mod" ./needrestart-fetch --force | jq -r .kernelStatus; }
+t "kernel check ignores a newer kernel from another package" test "$(kstat)" = current
+mkdir -p "$env7/mod/1.1-arch1-1"; echo linux >"$env7/mod/1.1-arch1-1/pkgbase"; touch "$env7/mod/1.1-arch1-1/vmlinuz"
+t "kernel check sees a newer build of the running kernel" test "$(kstat)" = outdated
+rm -r "$env7/mod/1.1-arch1-1" "$env7/mod/1.0-arch1-1"
+t "kernel check sees that the running kernel was replaced" test "$(kstat)" = outdated
+
+# --- fix-fetch, from saved answers only
+fx=$(new_env); mocked_pacman "$fx"; mkdir -p "$fx/c"
+echo '{"containers":{"cna":{"affected":[{"product":"demo","versions":[{"status":"affected","version":"0","lessThan":"2.0","versionType":"semver"}]}]}}}' >"$fx/c/cve-CVE-2026-0001.json"
+echo null >"$fx/c/deb-CVE-2026-0001.json"; echo null >"$fx/c/nvd-CVE-2026-0001.json"
+fixrun() { FAKE_INSTALLED="$1" SENTRY_TEST_PACMAN="$fx/bin/pacman" SENTRY_FIX_CACHE="$fx/c" https_proxy=http://127.0.0.1:9 ./fix-fetch "$2" | jq -r '.fixed | length'; }
+t "fix-fetch: older than the fix is not patched" test "$(fixrun 'demo 1.9-1' CVE-2026-0001:demo:1.5-1)" = 0
+t "fix-fetch: upgrading clears it at once" test "$(fixrun 'demo 2.0-1' CVE-2026-0001:demo:1.5-1)" = 1
+t "fix-fetch: a fix older than Arch's affected version is not proof" test "$(fixrun 'demo 2.6-1' CVE-2026-0001:demo:2.5-1)" = 0
+t "fix-fetch: no data is not proof" test "$(fixrun 'demo 9-1' CVE-2026-0002:demo:1.5-1)" = 0
 
 cat >"$env7/bin/fake-needrestart-current" <<'EOF'
 #!/bin/bash
@@ -903,16 +1008,111 @@ unset XDG_RUNTIME_DIR
 export XDG_RUNTIME_DIR="$old_runtime"
 
 echo
+echo "== text safety =="
+t "every Text block in the panel is plain text" \
+  test "$(grep -cE '(^|[^A-Za-z])Text \{' Panel.qml)" = "$(grep -A1 -E '(^|[^A-Za-z])Text \{' Panel.qml | grep -c 'textFormat: Text.PlainText')"
+t "the bar tooltip is cleaned" grep -q 'tooltipText: SentryModel.safeText(root.summary)' Panel.qml
+t "notifications are cleaned" grep -q 'SentryModel.safeText(headline, 200), SentryModel.safeText(body, 500)' Panel.qml
+
+echo
+echo "== attacks (fake feeds, no network) =="
+at=$(new_env); cp -a "$ROOT/." "$at/plugin"; AX="$at/x"; mkdir -p "$AX"
+cat >"$at/curl" <<'EOF'
+#!/bin/bash
+o="" w=0; while (($#)); do case $1 in -o) o=$2; shift;; -w) w=1; shift;; esac; shift; done
+if [[ -n $o ]]; then cat "$FAKE" >"$o"; else cat "$FAKE"; fi; ((w)) && printf 200; exit 0
+EOF
+printf '#!/bin/bash\necho "sudo 1.0-1"\n' >"$at/pacman"; chmod +x "$at/curl" "$at/pacman"
+sed -i "s#^readonly SENTRY_BIN_CURL=.*#readonly SENTRY_BIN_CURL=$at/curl#; s#^readonly SENTRY_BIN_SLEEP=.*#readonly SENTRY_BIN_SLEEP=/usr/bin/true#" "$at/plugin/_sentry-lib.sh"
+attack() { local d; d=$(mktemp -d "$at/run.XXXX"); FAKE=$1 XDG_RUNTIME_DIR=$d SENTRY_FIX_CACHE=$d/fix SENTRY_TEST_PACMAN="$at/pacman" timeout 60 "$at/plugin/$2" "${@:3}" 2>/dev/null; }
+
+echo TOPSECRET >"$AX/secret"
+xxe() { printf '<?xml version="1.0" encoding="%s"?>\n<!DOCTYPE rss [<!ENTITY x SYSTEM "file://%s">]>\n<rss><channel><item><title>T &x;</title><link>https://a</link><pubDate>%s</pubDate></item></channel></rss>' "$1" "$AX/secret" "$(date -uR)"; }
+for enc in UTF-8 UTF-16 UTF-16LE UTF-16BE UTF-32 IBM037 UTF-7 ISO-8859-1; do
+  xxe "$enc" | iconv -f UTF-8 -t "$enc" >"$AX/xxe.xml" 2>/dev/null
+  t "alerts-fetch can't be made to read a file ($enc)" jq -e '.ok == false' <<<"$(attack "$AX/xxe.xml" alerts-fetch)"
+done
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<rss><channel><item><title>Good\n one</title><link>https://a</link><pubDate>%s</pubDate></item></channel></rss>' "$(date -uR)" >"$AX/good.xml"
+t "alerts-fetch still reads a normal feed" jq -e '.count == 1 and .advisories[0].title == "Good one"' <<<"$(attack "$AX/good.xml" alerts-fetch)"
+
+real='{"name":"AVG-REAL","packages":["sudo"],"status":"Fixed","severity":"Critical","affected":"1","fixed":"9999-1","issues":["CVE-2026-1"]}'
+n=0
+for bad in '{"name":"","packages":["sudo"],"status":"Fixed","severity":"Low","fixed":"9999","issues":[]}' '{"name":"N","packages":"str"}' \
+  '{"name":"N","packages":["sudo"],"status":"Fixed","severity":{"a":1},"fixed":"9999"}' '"text"' 'null' '[]' '{"name":"@","packages":["sudo"],"status":"Fixed","fixed":"9999"}' \
+  '{"name":"A\nB","packages":["sudo"],"status":"Fixed","severity":"Low","fixed":"9999","issues":[]}' '{"name":"N","packages":["sudo"],"status":"Fixed","issues":5}' \
+  '{"name":"N\n","packages":["sudo"],"status":"Fixed","fixed":"9999","issues":[]}' '{"name":"N","packages":["sudo"],"status":"Fixed","type":"a\u001fb","fixed":"9999"}' '{"name":"N","packages":["sudo"],"status":"Fixed","fixed":"--help"}'; do
+  n=$((n + 1)); echo "[$bad,$real]" >"$AX/mix.json"
+  t "bad Arch entry $n can't hide or fake a warning" jq -e '[.advisories[].name] == ["AVG-REAL"] and .failed == 1' <<<"$(attack "$AX/mix.json" arch-fetch)"
+done
+jq -nc '[range(0;60000)|{name:"AVG-\(.)",packages:["other"],status:"Vulnerable",severity:"High",affected:"1",fixed:null,issues:["CVE-2020-\(.)"]}]' >"$AX/big.json"
+t "a huge Arch feed still finishes" jq -e '.ok == true and .count == 0' <<<"$(attack "$AX/big.json" arch-fetch)"
+jq -nc '[range(0;1500)|{name:"AVG-\(.)",packages:["sudo"],status:"Vulnerable",severity:"High",affected:"0.5",fixed:null,issues:["CVE-2020-\(.)"]}]' >"$AX/mid.json"
+t "1500 matching Arch entries are all reported" jq -e '.ok == true and (.unconfirmed | length) == 1500' <<<"$(attack "$AX/mid.json" arch-fetch)"
+sed 's/AVG-/BIG-/g' "$AX/big.json" | sed 's/"other"/"sudo"/g' >"$AX/over.json"
+t "an impossible number of matches is an error, not a hang" jq -e '.ok == false' <<<"$(attack "$AX/over.json" arch-fetch)"
+t "every panel check has a time limit" test "$(grep -cE 'command = \[(arch|kev|nvd|alerts|osv|ghsa|needrestart|trivy|aur|restart|firmware|epss|exploitdb|fix|cve)Path' Panel.qml)" = 0
+
+fixans() { echo "{\"containers\":{\"cna\":{\"affected\":$1}}}" >"$AX/fix.json"; attack "$AX/fix.json" fix-fetch CVE-2026-1001:sudo | jq -r '.fixed | length'; }
+lt='{"status":"affected","version":"0","lessThan":"0.9"}'
+t "fix-fetch ignores an entry that names no product" test "$(fixans "[{\"versions\":[$lt]}]")" = 0
+t "fix-fetch accepts an unnamed product with a matching package name" test "$(fixans "[{\"packageName\":\"sudo\",\"versions\":[$lt]}]")" = 1
+t "fix-fetch: an inclusive affected range is not proof" test "$(fixans "[{\"versions\":[$lt]},{\"product\":\"sudo\",\"versions\":[$lt,{\"status\":\"affected\",\"version\":\"0\",\"lessThanOrEqual\":\"1.0\"}]}]")" = 0
+t "fix-fetch: an open affected version is not proof" test "$(fixans "[{\"product\":\"sudo\",\"versions\":[$lt,{\"status\":\"affected\",\"version\":\"1.0\"}]}]")" = 0
+t "fix-fetch: affected by default is not proof" test "$(fixans "[{\"product\":\"sudo\",\"defaultStatus\":\"affected\",\"versions\":[$lt]}]")" = 0
+t "fix-fetch: an unreadable range is not proof" test "$(fixans "[{\"product\":\"sudo\",\"versions\":[$lt,{\"status\":\"affected\",\"lessThan\":\"*\"}]}]")" = 0
+
+echo '[{"name":"A","packages":["sudo"],"status":"Fixed","severity":"High","type":"\u001b]0;HACK\u0007","affected":"1","fixed":"9999-\u001b[31mX","issues":[]}]' >"$AX/esc.json"
+# Feed the display step directly too, in case the Arch checks ever loosen.
+printf '#!/bin/bash\nprintf %%s '"'"'{"ok":true,"count":1,"advisories":[{"severity":"\\u001b]0;HACK\\u0007High","packages":"p\\u009b2J","fixed":"1\\u001b[31m"}]}'"'"'\n' >"$at/plugin/arch-fetch.fake"; chmod +x "$at/plugin/arch-fetch.fake"
+t "Arch check drops control codes" jq -e '.count == 0 and .failed == 1' <<<"$(attack "$AX/esc.json" arch-fetch)"
+mv "$at/plugin/arch-fetch.fake" "$at/plugin/arch-fetch"
+cli=$(TERM=dumb attack "$AX/esc.json" cyber-sentry-status | grep -a HACK)
+t "terminal command shows the row" test -n "$cli"
+t "terminal command removes control codes" test "$(printf %s "$cli" | LC_ALL=C tr -d '\040-\176' | wc -c)" = 0
+
+echo
+echo "== aur, restart and firmware checks =="
+nx=$(new_env); mkdir -p "$nx/omarchy-cyber-sentry" "$nx/proc/1" "$nx/proc/2"
+cat >"$nx/pacman" <<'EOF'
+#!/bin/bash
+case $1 in -Qi) echo "Install Date    : Thu Jun 11 2026";; -Qm) printf 'evil-bin 1-1\nfine 2-1\n';; *) echo "fine 2-1";; esac
+EOF
+chmod +x "$nx/pacman"; echo evil-bin >"$nx/omarchy-cyber-sentry/aur-bad-list.txt"
+naur=$(XDG_RUNTIME_DIR="$nx" SENTRY_TEST_PACMAN="$nx/pacman" ./aur-fetch)
+t "aur-fetch finds a listed package with its install date" \
+  jq -e '.count == 1 and .checked == 2 and .hits[0].name == "evil-bin" and (.hits[0].installed | contains("2026"))' <<<"$naur"
+t "aur-fetch matches whole names only" jq -e 'all(.hits[]; .name != "fine")' <<<"$naur"
+nx2=$(new_env)
+t "aur-fetch offline with nothing saved is an error" \
+  jq -e '.ok == false' <<<"$(XDG_RUNTIME_DIR="$nx2" https_proxy=http://127.0.0.1:9 ./aur-fetch)"
+echo '7f00-7f01 r-xp 00000000 00:00 1   /usr/lib/libssl.so.3 (deleted)' >"$nx/proc/1/maps"; echo oldapp >"$nx/proc/1/comm"
+echo '7f00-7f01 r-xp 00000000 00:00 1   /usr/lib/libssl.so.3' >"$nx/proc/2/maps"; echo newapp >"$nx/proc/2/comm"
+t "restart-fetch lists only programs on replaced libraries" \
+  jq -e '.programs == ["oldapp"]' <<<"$(SENTRY_TEST_PROC="$nx/proc" ./restart-fetch)"
+t "restart-fetch that can read nothing is an error" \
+  jq -e '.ok == false' <<<"$(SENTRY_TEST_PROC="$nx2" ./restart-fetch)"
+cat >"$nx/fw" <<'EOF'
+#!/bin/bash
+[[ $1 == refresh ]] && exit 1
+echo '{"Devices":[{"Name":"BIOS","Version":"1","Releases":[{"Version":"2","Issues":["CVE-2026-0001"]}]}]}'
+EOF
+printf '#!/bin/bash\nexit 1\n' >"$nx/fwbad"; chmod +x "$nx/fw" "$nx/fwbad"; echo x >"$nx/meta"; touch -d '40 days ago' "$nx/oldmeta"; echo x >"$nx/oldmeta"; touch -d '40 days ago' "$nx/oldmeta"
+fwrun() { XDG_RUNTIME_DIR="$nx" SENTRY_TEST_FWUPD="$nx/$1" SENTRY_TEST_FWUPD_META="$nx/$2" ./firmware-fetch --force; }
+t "firmware-fetch lists an update" jq -e '.count == 1 and .updates[0].next == "2" and .stale == false' <<<"$(fwrun fw meta)"
+t "firmware-fetch marks an old list stale" jq -e '.stale == true' <<<"$(fwrun fw oldmeta)"
+t "firmware-fetch failure is an error" jq -e '.ok == false' <<<"$(fwrun fwbad meta)"
+
+echo
 echo "== manifest.json =="
 
 t "manifest.json is valid JSON" \
-  jq -e '.schemaVersion == 1 and .version == "2.6.0"' "$(dirname "$0")/../manifest.json"
+  jq -e '.schemaVersion == 1 and .version == "2.6.0"' "$ROOT/manifest.json"
 t "manifest.json has all new settings" \
-  jq -e '(.barWidget.defaults.nvdEnabled != null) and (.barWidget.defaults.alertsEnabled != null) and (.barWidget.defaults.epssEnabled != null) and (.barWidget.defaults.exploitdbEnabled != null) and (.barWidget.defaults.showKevBadge != null) and (.barWidget.defaults.kevRecentDays != null) and (.barWidget.defaults.kevAffectsMeOnly != null) and (.barWidget.defaults.osvEnabled != null) and (.barWidget.defaults.ghsaEnabled != null) and (.barWidget.defaults.needrestartEnabled != null) and (.barWidget.defaults.trivyEnabled != null)' "$(dirname "$0")/../manifest.json"
+  jq -e '(.barWidget.defaults.nvdEnabled != null) and (.barWidget.defaults.alertsEnabled != null) and (.barWidget.defaults.epssEnabled != null) and (.barWidget.defaults.exploitdbEnabled != null) and (.barWidget.defaults.showKevBadge != null) and (.barWidget.defaults.kevRecentDays != null) and (.barWidget.defaults.kevAffectsMeOnly != null) and (.barWidget.defaults.osvEnabled != null) and (.barWidget.defaults.ghsaEnabled != null) and (.barWidget.defaults.needrestartEnabled != null) and (.barWidget.defaults.trivyEnabled != null)' "$ROOT/manifest.json"
 t "manifest.json has the trend/watchlist/digest/dnd settings" \
-  jq -e '(.barWidget.defaults.showTrend != null) and (.barWidget.defaults.digestEnabled != null) and (.barWidget.defaults.digestIntervalDays != null) and (.barWidget.defaults.dndEnabled != null) and (.barWidget.defaults.dndStart != null) and (.barWidget.defaults.dndEnd != null)' "$(dirname "$0")/../manifest.json"
+  jq -e '(.barWidget.defaults.showTrend != null) and (.barWidget.defaults.digestEnabled != null) and (.barWidget.defaults.digestIntervalDays != null) and (.barWidget.defaults.dndEnabled != null) and (.barWidget.defaults.dndStart != null) and (.barWidget.defaults.dndEnd != null)' "$ROOT/manifest.json"
 t "manifest.json schema keys match defaults keys exactly" \
-  jq -e '(.barWidget.defaults | keys | sort) == (.barWidget.schema | map(.key) | sort)' "$(dirname "$0")/../manifest.json"
+  jq -e '(.barWidget.defaults | keys | sort) == (.barWidget.schema | map(.key) | sort)' "$ROOT/manifest.json"
 
 echo
 echo "== result: $pass passed, $fail failed =="
