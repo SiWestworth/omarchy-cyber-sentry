@@ -242,6 +242,17 @@ fi
 "$SENTRY_BIN_MKDIR" -p -m 700 "$DETAILS" 2>/dev/null
 sentry_owned_by_us "$DETAILS" || die "vulnerability cache is not safe to use"
 export VULN_URL UA DETAILS
+# One advisory record (JSON, only ever read with jq) into the details cache.
+fetch_one() {
+  local t
+  t=$("$SENTRY_BIN_MKTEMP" "$DETAILS/.tmp.XXXXXXXX") || return 0
+  if "$SENTRY_BIN_CURL" -fsSL --max-time 20 --max-filesize 4194304 --proto =https --proto-redir =https \
+       -A "$UA" "$VULN_URL/$1" -o "$t" 2>/dev/null && "$SENTRY_BIN_JQ" -e '.id' "$t" >/dev/null 2>&1; then
+    "$SENTRY_BIN_MV" -f "$t" "$DETAILS/$1.json"
+  else
+    "$SENTRY_BIN_RM" -f "$t"
+  fi
+}
 fetch_ids() { # ids on stdin
   if [[ -n ${SENTRY_TEST_OSV_DETAILS_DIR:-} ]]; then   # test seam: records from a folder
     while IFS= read -r id; do
@@ -253,10 +264,13 @@ fetch_ids() { # ids on stdin
     f="$DETAILS/$id.json"
     if [[ ! -s $f ]] || sentry_needs_refresh "$f" "$DETAIL_TTL"; then printf '%s\n' "$id"; fi
   done | "$SENTRY_BIN_HEAD" -n "$MAX_DETAILS" |
-    "$BIN_XARGS" -r -P 8 -I{} sh -c '
-      t=$(/usr/bin/mktemp "$DETAILS/.tmp.XXXXXXXX") || exit 0
-      if /usr/bin/curl -fsSL --max-time 20 --max-filesize 4194304 --proto =https --proto-redir =https -A "$UA" "$VULN_URL/$1" -o "$t" 2>/dev/null &&
-         /usr/bin/jq -e ".id" "$t" >/dev/null 2>&1; then /usr/bin/mv -f "$t" "$DETAILS/$1.json"; else /usr/bin/rm -f "$t"; fi' sh {}
+    { # up to 8 downloads at once
+      while IFS= read -r id; do
+        while running=($(jobs -rp)); (( ${#running[@]} >= 8 )); do wait -n; done
+        fetch_one "$id" &
+      done
+      wait
+    }
 }
 "$SENTRY_BIN_JQ" -r '[.[][]] | unique[]' <<<"$hits" | fetch_ids
 # Go's own advisories carry no severity. Their GitHub twin (GHSA-…) often has
