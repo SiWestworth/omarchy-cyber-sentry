@@ -1,0 +1,81 @@
+#!/bin/bash
+
+# Package file integrity check — the ROOT half of Cyber Sentry's integrity
+# feature. Compares every installed file against what its package recorded
+# (pacman -Qkk) and writes a small summary the panel can read.
+#
+# Runs as root from a systemd timer, so it is installed as a root-owned copy
+# (/usr/local/lib/cyber-sentry/integrity-check, by integrity-install). It is
+# self-contained on purpose: it never sources or runs anything from the
+# plugin folder or any home directory, which a non-root program could change.
+#
+# What counts:
+#   changed  content of a program, library, kernel module or boot file differs
+#            (size, SHA256, file type or symlink target) — a warning
+#   perms    permissions or ownership differ — a note
+#   missing  a packaged file is gone — a note
+# Ignored: edited config files (pacman's "backup file" lines), anything under
+# /var (runtime data), modification-time-only differences, and the Java
+# default symlinks archlinux-java switches on purpose.
+#
+# Limit: pacman's own database is the reference. Malware that already has
+# root can edit it too; this catches tampering by anything less, and by
+# careless scripts.
+#
+# Usage: integrity-check [--out FILE]   (default /var/lib/cyber-sentry/integrity.json)
+
+set -uo pipefail
+export PATH=/usr/bin LC_ALL=C
+
+out=/var/lib/cyber-sentry/integrity.json
+[[ ${1:-} == --out && -n ${2:-} ]] && out=$2
+pacman_bin="${SENTRY_TEST_PACMAN:-/usr/bin/pacman}"
+started=$(/usr/bin/date -u +%FT%TZ)
+
+dir=${out%/*}
+/usr/bin/mkdir -p "$dir" && /usr/bin/chmod 0755 "$dir" || exit 1
+tmp=$(/usr/bin/mktemp "$dir/.integrity.XXXXXXXX") || exit 1
+trap '/usr/bin/rm -f "$tmp"' EXIT
+
+# Problems go to stderr ("warning: …"), config files to stdout ("backup
+# file: …"); the per-package totals on stdout are not needed. Exit status is
+# non-zero whenever anything differs, so it is only recorded.
+raw=$("$pacman_bin" -Qkk 2>&1)
+rc=$?
+
+printf '%s\n' "$raw" | /usr/bin/awk -v started="$started" -v rc="$rc" '
+  function jesc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\001-\037\177]/, "?", s); return s }
+  /^backup file:/ { next }
+  /^warning: / {
+    line = substr($0, 10)
+    i = index(line, ": "); if (!i) next
+    pkg = substr(line, 1, i - 1); rest = substr(line, i + 2)
+    if (match(rest, / \([^()]*\)$/) == 0) next
+    path = substr(rest, 1, RSTART - 1); why = substr(rest, RSTART + 2, RLENGTH - 3)
+    if (path !~ /^\//) next
+    if (path ~ /^\/var\//) next
+    # Switched on purpose by archlinux-java.
+    if (path ~ /^\/usr\/lib\/jvm\/default(-runtime)?$/) next
+    if (why ~ /Modification time mismatch/) next
+    if (why ~ /Size mismatch|SHA256 checksum mismatch|File type mismatch|Symlink path mismatch/) {
+      if (path ~ /^\/(usr\/(bin|sbin|lib|lib32|lib64|libexec)|boot|opt|etc\/(pam\.d|sudoers|ld\.so))/) kind = "changed"; else kind = "other"
+    } else if (why ~ /Permissions mismatch|UID mismatch|GID mismatch/) kind = "perms"
+    else if (why ~ /No such file/) kind = "missing"
+    else next
+    key = kind SUBSEP pkg SUBSEP path
+    if (key in seen) { seen[key] = seen[key] ", " why; next }
+    seen[key] = why; order[++n] = key
+  }
+  END {
+    printf "{\"ok\":true,\"source\":\"integrity\",\"checkedAt\":\"%s\",\"pacmanExit\":%d,\"files\":[", started, rc
+    c = 0
+    for (j = 1; j <= n; j++) {
+      split(order[j], p, SUBSEP)
+      if (c++ < 200) printf "%s{\"kind\":\"%s\",\"package\":\"%s\",\"path\":\"%s\",\"why\":\"%s\"}", (c > 1 ? "," : ""), p[1], jesc(p[2]), jesc(p[3]), jesc(seen[order[j]])
+      count[p[1]]++
+    }
+    printf "],\"changed\":%d,\"other\":%d,\"perms\":%d,\"missing\":%d,\"total\":%d}\n", count["changed"] + 0, count["other"] + 0, count["perms"] + 0, count["missing"] + 0, n
+  }' > "$tmp" || exit 1
+
+/usr/bin/chmod 0644 "$tmp" && /usr/bin/mv -f "$tmp" "$out"
+trap - EXIT

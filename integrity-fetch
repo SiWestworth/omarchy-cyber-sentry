@@ -1,0 +1,34 @@
+#!/bin/bash
+
+# Reads the result of the root integrity check (integrity-check, installed by
+# integrity-install) for the panel. Never needs or asks for root.
+#
+# Prints {"ok":true,"source":"integrity","available":false} when the check
+# isn't installed, else the saved result plus "ageDays" and "stale" (older
+# than 10 days: the timer isn't running), or {"ok":false,"error":...}.
+
+set -uo pipefail
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly RESULT="${SENTRY_TEST_INTEGRITY_FILE:-/var/lib/cyber-sentry/integrity.json}"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"integrity", error:$m}'; exit 0; }
+
+if [[ ! -e $RESULT ]]; then
+  if [[ -e /usr/local/lib/cyber-sentry/integrity-check && -z ${SENTRY_TEST_INTEGRITY_FILE:-} ]]; then
+    "$SENTRY_BIN_JQ" -cn '{ok:true, source:"integrity", available:true, pending:true, total:0, changed:0, files:[]}'
+  else
+    "$SENTRY_BIN_JQ" -cn '{ok:true, source:"integrity", available:false}'
+  fi
+  exit 0
+fi
+[[ -f $RESULT && ! -L $RESULT ]] || die "the saved result is not a plain file"
+# Must be written by root, or anyone could fake an all-clear.
+[[ -n ${SENTRY_TEST_INTEGRITY_FILE:-} || $("$SENTRY_BIN_STAT" -c %u "$RESULT") == 0 ]] || die "the saved result isn't owned by root"
+
+now=$("$SENTRY_BIN_DATE" +%s)
+mtime=$("$SENTRY_BIN_STAT" -c %Y "$RESULT" 2>/dev/null || echo 0)
+"$SENTRY_BIN_JQ" -c --argjson age "$(( (now - mtime) / 86400 ))" '
+  select(type == "object" and .ok == true and (.files | type == "array"))
+  | . + {available: true, ageDays: $age, stale: ($age > 10)}' "$RESULT" 2>/dev/null | "$SENTRY_BIN_GREP" . ||
+  die "the saved result can't be read"

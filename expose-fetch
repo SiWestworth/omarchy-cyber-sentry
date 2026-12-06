@@ -1,0 +1,111 @@
+#!/bin/bash
+
+# Services other machines can reach, ranked by how well they are sandboxed.
+#
+# Every listening socket (TCP and UDP, from `ss -e`) is traced to the systemd
+# unit that owns it, by the cgroup the kernel records for the socket, so no
+# root is needed. Each service gets systemd's own sandboxing score
+# (`systemd-analyze security`, 0 = locked down … 10 = runs with full rights),
+# and where it can be reached from:
+#   all       every network (0.0.0.0, ::, *)
+#   network   one real network interface (Wi-Fi, Ethernet, VPN)
+#   virtual   only containers / VMs on this machine (docker0, virbr0, …)
+#   local     only this computer (loopback)
+# Desktop discovery traffic (mDNS, LLMNR, DHCP, SSDP) is listed apart: it
+# listens everywhere by design.
+#
+# Usage: expose-fetch
+# Prints {"ok":true,"source":"expose","firewall":bool,"services":[{unit,name,
+#   kind: system|user|app|kernel, reach, exposure, predicate, ports:[…],
+#   discovery}], "localOnly":N} or {"ok":false,"error":...}.
+
+set -uo pipefail
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly BIN_SS="${SENTRY_TEST_SS:-/usr/bin/ss}"
+readonly BIN_IP="${SENTRY_TEST_IP:-/usr/bin/ip}"
+readonly BIN_SYSTEMCTL="${SENTRY_TEST_SYSTEMCTL:-/usr/bin/systemctl}"
+readonly BIN_ANALYZE="${SENTRY_TEST_ANALYZE:-/usr/bin/systemd-analyze}"
+readonly BIN_AWK=/usr/bin/awk
+readonly NET="${SENTRY_TEST_SYS_NET:-/sys/class/net}"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"expose", error:$m}'; exit 0; }
+
+[[ -x $BIN_SS ]] || die "ss (iproute2) is not installed"
+sockets=$("$BIN_SS" -tulnHe 2>/dev/null) || die "ss could not list listening sockets"
+
+# Interfaces with no hardware behind them that only reach local containers and
+# VMs. A VPN (tun/WireGuard/tailscale) is virtual too but reaches other
+# machines, so it counts as a network.
+virtual_ifs=$(for d in "$NET"/*; do
+  n=${d##*/}
+  [[ $n == lo ]] && continue
+  [[ $n =~ ^(docker|virbr|br-|veth|podman|cni|lxc|lxd|vnet|incus) ]] && echo "$n"
+done)
+# address → interface, for sockets bound to one address
+addr_ifs=$("$BIN_IP" -o addr show 2>/dev/null | "$BIN_AWK" '{ split($4, a, "/"); print a[1], $2 }')
+
+firewall=false
+mapfile -t fw < <("$BIN_SYSTEMCTL" is-active ufw.service nftables.service firewalld.service iptables.service 2>/dev/null)
+for s in "${fw[@]}"; do [[ $s == active ]] && firewall=true; done
+
+scores=$("$BIN_ANALYZE" security --json=short --no-pager 2>/dev/null | "$SENTRY_BIN_JQ" -c 'map({(.unit): .}) | add // {}' 2>/dev/null) || scores='{}'
+uscores=$("$BIN_ANALYZE" --user security --json=short --no-pager 2>/dev/null | "$SENTRY_BIN_JQ" -c 'map({(.unit): .}) | add // {}' 2>/dev/null) || uscores='{}'
+[[ -n $scores ]] || scores='{}'; [[ -n $uscores ]] || uscores='{}'
+
+# One TSV line per socket: proto, address, interface (from %iface), port, cgroup.
+rows=$(printf '%s\n' "$sockets" | "$BIN_AWK" '
+  NF >= 5 {
+    proto = $1; local = $5; cg = ""
+    for (i = 6; i <= NF; i++) if ($i ~ /^cgroup:/) cg = substr($i, 8)
+    port = local; sub(/.*:/, "", port); addr = local; sub(/:[^:]*$/, "", addr)
+    iface = ""; if (addr ~ /%/) { iface = addr; sub(/.*%/, "", iface); sub(/%.*/, "", addr) }
+    gsub(/^\[|\]$/, "", addr)
+    printf "%s\t%s\t%s\t%s\t%s\n", proto, addr, iface, port, cg
+  }')
+
+printf '%s' "$rows" | "$SENTRY_BIN_JQ" -R -s -c \
+  --arg virt "$virtual_ifs" --arg addrs "$addr_ifs" --argjson fw "$firewall" \
+  --argjson sc "$scores" --argjson usc "$uscores" '
+  ($virt | split("\n") | map(select(length > 0))) as $vifs
+  | ($addrs | split("\n") | map(select(length > 0) | split(" ") | {(.[0]): .[1]}) | add // {}) as $ifOf
+  | def virtual($i): any($vifs[]; . == $i) or ($i | test("^(docker|virbr|br-|veth|podman|cni|lxc|lxd|vnet|incus)"));
+    def reach($a; $i):
+      if $i == "lo" or ($a | test("^127\\.")) or $a == "::1" then "local"
+      elif $i != "" and virtual($i) then "virtual"
+      elif $a == "0.0.0.0" or $a == "::" or $a == "*" then "all"
+      elif ($a | test("^(224\\.|239\\.|ff[0-9a-f]{2}:)")) then "all"
+      elif ($ifOf[$a] // "") != "" and virtual($ifOf[$a]) then "virtual"
+      else "network" end;
+    def discovery($proto; $port): $proto == "udp" and (["5353", "5355", "67", "68", "546", "547", "1900", "3702"] | index([$port]) != null);
+    def owner($cg):
+      ($cg | split("/") | map(select(length > 0)) | last // "") as $leaf
+      | if $cg == "" then {unit: "", name: "kernel or unknown", kind: "kernel"}
+        elif ($cg | startswith("/system.slice/")) and ($leaf | endswith(".service")) then {unit: $leaf, name: ($leaf | rtrimstr(".service")), kind: "system"}
+        elif ($leaf | endswith(".service")) then {unit: $leaf, name: ($leaf | rtrimstr(".service")), kind: "user"}
+        elif ($leaf | endswith(".scope")) then
+          {unit: $leaf, kind: "app",
+           name: ($leaf | rtrimstr(".scope") | sub("^app-"; "") | sub("^(Hyprland|graphical|uwsm)-"; "")
+                  | sub("-[0-9a-f]{6,}$"; "") | sub("-[0-9]+$"; "") | split(".") | last)}
+        else {unit: $leaf, name: $leaf, kind: "other"} end;
+  [ split("\n")[] | select(length > 0) | split("\t")
+    | {proto: .[0], addr: .[1], iface: .[2], port: .[3], cg: (.[4] // "")}
+    | . + {reach: reach(.addr; .iface)} ]
+  | (map(select(.reach == "local" or .reach == "virtual")) | length) as $hidden
+  | map(select(.reach == "all" or .reach == "network"))
+  | group_by(.cg)
+  | map(. as $g | owner($g[0].cg) as $o
+      | (if $o.kind == "system" then $sc[$o.unit] elif $o.kind == "user" then $usc[$o.unit] else null end) as $s
+      | $o + {
+          reach: (if any($g[]; .reach == "all") then "all" else "network" end),
+          ports: ([$g[] | "\(.port)/\(.proto)"] | unique),
+          discovery: all($g[]; discovery(.proto; .port)),
+          exposure: (($s.exposure // null) | if . == null then null else tonumber end),
+          predicate: ($s.predicate // null)})
+  # One app often holds several scopes (two Chromium windows): show it once.
+  | group_by([.kind, (.name | ascii_downcase)])
+  | map(.[0] + {ports: ([.[].ports[]] | unique), reach: (if any(.[]; .reach == "all") then "all" else "network" end),
+                discovery: all(.[]; .discovery)})
+  | sort_by(.discovery, -(.exposure // 10))
+  | {ok: true, source: "expose", firewall: $fw, localOnly: $hidden, services: .}' 2>/dev/null ||
+  die "could not read the listening services"

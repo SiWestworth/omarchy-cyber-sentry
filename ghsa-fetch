@@ -35,10 +35,12 @@ die() {
 
 sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
 
+stale=false
 if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
   tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
 
   all_results="[]"
+  refresh_failed=0
   for severity in high critical; do
     url="${BASE_URL}?type=reviewed&severity=${severity}&sort=published&direction=desc&per_page=${PER_PAGE}"
 
@@ -46,8 +48,10 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
       "${SENTRY_CURL_HTTPS_ONLY[@]}" \
       -A "$UA" -H "Accept: application/vnd.github+json" "$url" 2>/dev/null)
 
+    batch=""
     if [[ -n $raw ]]; then
       batch=$(printf '%s' "$raw" | "$SENTRY_BIN_JQ" -c '
+        if type != "array" then error("bad") else . end |
         [.[]? | {
           id: .ghsa_id,
           cve_id: (.cve_id // ""),
@@ -71,8 +75,10 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
         all_results=$(printf '%s' "$all_results" "$batch" | "$SENTRY_BIN_JQ" -sc '.[0] + .[1]')
       fi
     fi
+    [[ -n $batch ]] || refresh_failed=1
   done
 
+  if (( ! refresh_failed )); then
   deduped=$(printf '%s' "$all_results" | "$SENTRY_BIN_JQ" -c '
     unique_by(.id) | sort_by(.published) | reverse
   ' 2>/dev/null)
@@ -83,6 +89,11 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
     '{ok:true, source:"ghsa", count:length, checkedAt:$checked, advisories:.}' > "$tmp" 2>/dev/null
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
+  else
+    "$SENTRY_BIN_RM" -f "$tmp"
+    sentry_stale_cache_usable "$CACHE_FILE" || die "GHSA API is unreachable"
+    stale=true
+  fi
 fi
 
 [[ -s $CACHE_FILE ]] || die "GHSA cache is empty"
@@ -91,4 +102,4 @@ sentry_safe_regular_file "$CACHE_FILE" || die "cache file is not safe to read"
 "$SENTRY_BIN_JQ" -e 'type=="object" and (.advisories | type=="array")' "$CACHE_FILE" >/dev/null 2>&1 ||
   die "GHSA cache contains unparseable data"
 
-"$SENTRY_BIN_CAT" "$CACHE_FILE"
+"$SENTRY_BIN_JQ" -c --argjson stale "$stale" '. + {stale:$stale}' "$CACHE_FILE"

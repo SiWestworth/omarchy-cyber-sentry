@@ -1,0 +1,100 @@
+#!/bin/bash
+
+# Warning signs in the build and install scripts of AUR / foreign packages.
+# The July 2025 AUR malware hid in exactly these: a PKGBUILD that fetched and
+# ran a script, so the package looked normal but installed a remote-access
+# trojan. Official packages are signed by Arch and not checked here.
+#
+# Read locally, never downloaded, so your package list stays on this machine:
+#   install   the scriptlet pacman ran as root, from its own database
+#             (/var/lib/pacman/local/<pkg>-<ver>/install)
+#   PKGBUILD  the build script, from an AUR helper's cache if one kept it
+#             (yay, paru, pikaur, aurutils); the cached copy can be newer
+#             than what is installed
+#
+# Patterns (each a warning unless noted):
+#   pipe-to-shell     curl/wget output run by a shell (piped in, sh -c "$(curl …)",
+#                     or bash/source <(curl …))
+#   hidden-code       base64 decoding, or eval of a command's output
+#   paste-host        pastebin, transfer.sh, termbin, ngrok, Discord webhooks/CDN
+#   raw-ip            a download from a bare IP address
+#   inline-script     python -c / perl -e running network code
+#   install-download  the root install script downloads something
+#   build-download    the build downloads outside its checked sources (a note)
+#
+# Usage: pkgbuild-fetch
+# Prints {"ok":true,"source":"pkgbuild","count":N,"packages":N,"withBuildScript":N,
+#         "findings":[{package,file,kind,status,line,text}]}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly DB="${SENTRY_TEST_PACMAN_DB:-/var/lib/pacman/local}"
+readonly H="${SENTRY_TEST_HOME:-$HOME}"
+readonly BIN_AWK=/usr/bin/awk
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"pkgbuild", error:$m}'; exit 0; }
+
+mapfile -t foreign < <("$SENTRY_BIN_PACMAN" -Qm 2>/dev/null)
+
+findings="" with_build=0 checked=0
+# scan FILE PACKAGE LABEL IS_ROOT_INSTALL
+scan() {
+  local file=$1 pkg=$2 label=$3 root=$4
+  [[ -r $file && ! -L $file ]] || return 0
+  # One awk pass; comments are dropped so a commented-out line can't fire.
+  local out
+  out=$("$BIN_AWK" -v root="$root" '
+    function hit(kind, status) { printf "%s\t%s\t%d\t%s\n", kind, status, FNR, substr(line, 1, 160) }
+    {
+      line = $0; code = $0; sub(/(^|[ \t])#.*/, "", code)
+      if (code ~ /(curl|wget)[^|]*\|[ \t]*(sudo[ \t]+)?(ba|z|da|k)?sh([ \t]|$)/ ||
+          code ~ /(ba|z|da|k)?sh[ \t]+-c[ \t]+["'\'']?\$\([ \t]*(curl|wget)/ ||
+          code ~ /((ba|z|da|k)?sh|source|\.)[ \t]+<\([ \t]*(curl|wget)/) { hit("pipe-to-shell", "warn"); next }
+      if (code ~ /base64[ \t]+(-d|--decode)/ || code ~ /eval[ \t]+"?\$\(/) { hit("hidden-code", "warn"); next }
+      if (code ~ /(pastebin\.com|paste\.ee|transfer\.sh|termbin\.com|ngrok\.(io|app)|discord(app)?\.com\/api\/webhooks|cdn\.discordapp\.com)/) { hit("paste-host", "warn"); next }
+      if (code ~ /https?:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) { hit("raw-ip", "warn"); next }
+      if (code ~ /(python[0-9.]*[ \t]+-c|perl[ \t]+-e).*(urllib|requests|socket|http|LWP|IO::Socket)/) { hit("inline-script", "warn"); next }
+      if (code ~ /(^|[^A-Za-z0-9_-])(curl|wget)[ \t]/) { hit(root == "1" ? "install-download" : "build-download", root == "1" ? "warn" : "info"); next }
+    }' "$file" 2>/dev/null)
+  local kind status lineno text
+  while IFS=$'\t' read -r kind status lineno text; do
+    [[ -n $kind ]] || continue
+    findings+=$("$SENTRY_BIN_JQ" -cn --arg p "$pkg" --arg f "$label" --arg k "$kind" --arg s "$status" \
+      --argjson l "$lineno" --arg t "$text" '{package:$p, file:$f, kind:$k, status:$s, line:$l, text:$t}')$'\n'
+  done <<<"$out"
+}
+
+for entry in "${foreign[@]}"; do
+  read -r name version <<<"$entry"
+  [[ -n $name && -n $version ]] || continue
+  checked=$((checked + 1))
+  dbdir="$DB/$name-$version"
+  base=$name
+  if [[ -r $dbdir/desc ]]; then
+    b=$("$BIN_AWK" 'prev == "%BASE%" { print; exit } { prev = $0 }' "$dbdir/desc" 2>/dev/null)
+    [[ -n $b ]] && base=$b
+  fi
+  scan "$dbdir/install" "$name" "install script (ran as root)" 1
+  found=false
+  for d in "$H/.cache/yay/$base" "$H/.cache/paru/clone/$base" "$H/.cache/pikaur/build/$base" \
+           "$H/.cache/aurutils/sync/$base"; do
+    [[ -r $d/PKGBUILD ]] || continue
+    found=true
+    scan "$d/PKGBUILD" "$name" "PKGBUILD" 0
+    for inst in "$d"/*.install; do
+      [[ -e $inst ]] && scan "$inst" "$name" "${inst##*/}" 1
+    done
+    break
+  done
+  $found && with_build=$((with_build + 1))
+done
+
+printf '%s' "$findings" | "$SENTRY_BIN_JQ" -sc --argjson n "$checked" --argjson b "$with_build" \
+  --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  unique_by([.package, .kind, .text])
+  | {ok: true, source: "pkgbuild", checkedAt: $at, packages: $n, withBuildScript: $b,
+     count: (map(select(.status == "warn")) | length), findings: .}' 2>/dev/null ||
+  die "could not assemble the results"

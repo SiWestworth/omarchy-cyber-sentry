@@ -1,0 +1,99 @@
+#!/bin/bash
+
+# Exports this machine's installed packages as a CycloneDX 1.6 JSON file
+# (a software bill of materials), the format scanners such as Grype,
+# Dependency-Track and Trivy read.
+#
+#   components       every pacman package: name, version, architecture,
+#                    licenses, homepage, and a purl (pkg:alpm/arch/<name>@
+#                    <version>?arch=<arch>, the same form Syft uses).
+#                    AUR / foreign packages carry the property
+#                    cyber-sentry:foreign=true.
+#   vulnerabilities  the Arch advisories that affect an installed package right
+#                    now (from arch-fetch), each pointing at the packages it
+#                    affects. Advisories arch-fetch could not confirm against
+#                    your version are included with analysis state
+#                    "in_triage", as the Arch tab lists them.
+#
+# Read locally from pacman's database; nothing is sent anywhere. The file
+# contains your package list, so share it with care.
+#
+# Usage: sbom-export [--out FILE]
+#   default FILE: ~/cyber-sentry-packages-YYYY-MM-DD.cdx.json
+# Prints {"ok":true,"path":...,"components":N,"vulnerabilities":N} or
+# {"ok":false,"error":...}.
+
+set -uo pipefail
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly DB="${SENTRY_TEST_PACMAN_DB:-/var/lib/pacman/local}"
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+readonly BIN_AWK=/usr/bin/awk
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"sbom", error:$m}'; exit 0; }
+
+out="$HOME/cyber-sentry-packages-$("$SENTRY_BIN_DATE" +%F).cdx.json"
+[[ ${1:-} == --out && -n ${2:-} ]] && out=$2
+[[ -d $DB ]] || die "pacman's database was not found"
+
+# One TSV line per package from each desc file: name, version, arch, url,
+# licenses (joined with \x1f).
+pkgs=$("$BIN_AWK" '
+  FNR == 1 { if (name != "") emit(); name = ver = arch = url = lic = ""; sec = "" }
+  /^%[A-Z]+%$/ { sec = $0; next }
+  $0 == "" { sec = ""; next }
+  sec == "%NAME%" { name = $0 } sec == "%VERSION%" { ver = $0 } sec == "%ARCH%" { arch = $0 }
+  sec == "%URL%" { url = $0 } sec == "%LICENSE%" { lic = (lic == "" ? $0 : lic "\037" $0) }
+  function emit() { gsub(/\t/, " ", url); printf "%s\t%s\t%s\t%s\t%s\n", name, ver, arch, url, lic }
+  END { if (name != "") emit() }' "$DB"/*/desc 2>/dev/null)
+[[ -n $pkgs ]] || die "no packages could be read"
+
+foreign=$("$SENTRY_BIN_PACMAN" -Qmq 2>/dev/null)
+
+arch_json='{}'
+if [[ -n ${SENTRY_TEST_ARCH_JSON:-} ]]; then   # test seam: a saved arch-fetch result
+  arch_json=$("$SENTRY_BIN_CAT" "$SENTRY_TEST_ARCH_JSON")
+elif [[ -x ${BASH_SOURCE[0]%/*}/arch-fetch ]]; then
+  arch_json=$("${BASH_SOURCE[0]%/*}/arch-fetch" 2>/dev/null) || arch_json='{}'
+fi
+
+tmp_dir=${out%/*}; [[ $tmp_dir == "$out" ]] && tmp_dir=.
+tmp=$("$SENTRY_BIN_MKTEMP" "$tmp_dir/.sbom.XXXXXXXX") || die "can't write to $tmp_dir"
+trap '"$SENTRY_BIN_RM" -f "$tmp"' EXIT
+
+printf '%s' "$pkgs" | "$SENTRY_BIN_JQ" -R -s \
+  --arg foreign "$foreign" --argjson arch "$arch_json" \
+  --arg serial "urn:uuid:$(</proc/sys/kernel/random/uuid)" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  ($foreign | split("\n") | map(select(length > 0)) | map({(.): true}) | add // {}) as $isForeign
+  | [ split("\n")[] | select(length > 0) | split("\t")
+      | {name: .[0], version: .[1], arch: (.[2] // ""), url: (.[3] // ""), lic: ((.[4] // "") | split("\u001f") | map(select(length > 0)))} ]
+  | map(. + {ref: ("pkg:alpm/arch/" + (.name | @uri) + "@" + (.version | @uri) + (if .arch != "" then "?arch=" + .arch else "" end))}) as $p
+  | ($p | map({(.name): .ref}) | add // {}) as $refByName
+  | {
+      bomFormat: "CycloneDX", specVersion: "1.6", serialNumber: $serial, version: 1,
+      metadata: {timestamp: $at,
+        tools: {components: [{type: "application", name: "cyber-sentry", description: "Omarchy Cyber Sentry plugin"}]},
+        component: {type: "operating-system", name: "Arch Linux", "bom-ref": "os"}},
+      components: [ $p[] | {type: "application", "bom-ref": .ref, name, version, purl: .ref}
+        + (if (.lic | length) > 0 then {licenses: [.lic[] | {license: {name: .}}]} else {} end)
+        + (if .url != "" then {externalReferences: [{type: "website", url: .url}]} else {} end)
+        + (if $isForeign[.name] then {properties: [{name: "cyber-sentry:foreign", value: "true"}]} else {} end) ],
+      vulnerabilities: [ (($arch.advisories // [])[]? | objects | . + {confirmed: true}),
+                         (($arch.unconfirmed // [])[]? | objects | . + {confirmed: false})
+        | . as $a
+        | ([($a.packages // "") | tostring | split(" ")[] | split("=")[0] | select(length > 0) | $refByName[.] // empty]) as $refs
+        | select($refs | length > 0)
+        | {id: ($a.name // ""), source: {name: "Arch Linux Security Tracker", url: ("https://security.archlinux.org/" + ($a.name // ""))},
+           ratings: [{severity: (($a.severity // "unknown") | ascii_downcase), method: "other"}],
+           description: ($a.type // ""),
+           references: [($a.cves // [])[] | strings | {id: ., source: {name: "NVD", url: ("https://nvd.nist.gov/vuln/detail/" + .)}}],
+           affects: [$refs[] | {ref: .}]}
+          + (if $a.confirmed then {} else {analysis: {state: "in_triage",
+              detail: "Not yet confirmed to affect the installed version"}} end)
+          + (if ($a.fixed // "") != "" then {recommendation: ("Update to " + $a.fixed + " or later (sudo pacman -Syu)")} else {} end) ]
+    }' > "$tmp" 2>/dev/null || die "could not build the CycloneDX file"
+
+"$SENTRY_BIN_CHMOD" 0600 "$tmp"
+"$SENTRY_BIN_MV" -f "$tmp" "$out" || die "can't write $out"
+trap - EXIT
+"$SENTRY_BIN_JQ" -c --arg p "$out" '{ok: true, source: "sbom", path: $p, components: (.components | length), vulnerabilities: (.vulnerabilities | length)}' "$out"

@@ -43,8 +43,30 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
     "$SENTRY_BIN_JQ" -cn --arg checked "$checked" --arg status "$status" \
       '{ok:true, source:"needrestart", checkedAt:$checked, available:true, kernelStatus:$status}' > "$tmp" 2>/dev/null
   else
-    "$SENTRY_BIN_JQ" -cn --arg checked "$checked" \
-      '{ok:true, source:"needrestart", checkedAt:$checked, available:false, kernelStatus:"unknown"}' > "$tmp" 2>/dev/null
+    # needrestart isn't in Arch's main repos, so compare directly: the running
+    # kernel against the one its own package now has installed. Other installed
+    # kernels are ignored; having one isn't a pending update.
+    status=unknown
+    release_file="${SENTRY_TEST_OSRELEASE:-/proc/sys/kernel/osrelease}"
+    modules="${SENTRY_TEST_MODULES:-/usr/lib/modules}"
+    read -r running < "$release_file" 2>/dev/null
+    if [[ -n ${running:-} && -d $modules ]]; then
+      if [[ ! -f $modules/$running/vmlinuz ]]; then
+        # Its files were replaced by an update since boot.
+        status=outdated
+      elif [[ -r $modules/$running/pkgbase ]]; then
+        base=$(<"$modules/$running/pkgbase")
+        status=current
+        for other in "$modules"/*/; do
+          other=${other%/}
+          [[ ${other##*/} != "$running" && -f $other/vmlinuz && -r $other/pkgbase ]] || continue
+          [[ $(<"$other/pkgbase") == "$base" ]] || continue
+          (( $("$SENTRY_BIN_VERCMP" "${other##*/}" "$running") > 0 )) && status=outdated
+        done
+      fi
+    fi
+    "$SENTRY_BIN_JQ" -cn --arg checked "$checked" --arg status "$status" \
+      '{ok:true, source:"kernel", checkedAt:$checked, available:($status != "unknown"), kernelStatus:$status}' > "$tmp" 2>/dev/null
   fi
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"

@@ -1,0 +1,61 @@
+#!/bin/bash
+
+# Checks installed foreign packages against Arch's list of AUR packages that
+# were tampered with in 2026. The whole list is downloaded and compared here,
+# so no package name leaves this computer.
+#
+# Usage: aur-fetch [--force]
+# Prints {"ok":true,"source":"aur",...,"hits":[...]} or {"ok":false,"error":...}
+
+set -uo pipefail
+
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly URL="https://md.archlinux.org/s/SxbqukK6IA/download"
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly LIST="$CACHE_DIR/aur-bad-list.txt"
+readonly TTL="${SENTRY_AUR_TTL:-21600}"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"aur", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+stale=false
+if [[ ${1:-} == --force ]] || sentry_needs_refresh "$LIST" "$TTL"; then
+  tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+  clean=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+  n=0
+  if "$SENTRY_BIN_CURL" -fsSL --max-time 25 --max-filesize 4194304 \
+       "${SENTRY_CURL_HTTPS_ONLY[@]}" -A "$UA" "$URL" -o "$tmp" 2>/dev/null; then
+    "$SENTRY_BIN_GREP" -E '^[a-z0-9@_+][a-z0-9@._+-]{0,127}$' "$tmp" > "$clean"
+    n=$("$SENTRY_BIN_WC" -l < "$clean")
+  fi
+  "$SENTRY_BIN_RM" -f "$tmp"
+  # A shared page can be emptied or replaced; a short list is a failure.
+  if (( n >= 500 )); then
+    "$SENTRY_BIN_MV" -f "$clean" "$LIST"
+  else
+    "$SENTRY_BIN_RM" -f "$clean"
+    sentry_stale_cache_usable "$LIST" || die "Arch's bad-AUR-package list is unreachable"
+    stale=true
+  fi
+fi
+sentry_safe_regular_file "$LIST" || die "cache file is not safe to read"
+
+# pacman -Qm exits 1 when nothing is foreign, so check pacman itself first.
+[[ -n $("$SENTRY_BIN_PACMAN" -Q 2>/dev/null) ]] || die "pacman -Q returned no packages"
+
+checked=0 hits=""
+while read -r name ver; do
+  [[ -n $name ]] || continue
+  checked=$((checked + 1))
+  "$SENTRY_BIN_GREP" -qxF -- "$name" "$LIST" || continue
+  when=$(LC_ALL=C "$SENTRY_BIN_PACMAN" -Qi -- "$name" 2>/dev/null | "$SENTRY_BIN_SED" -n 's/^Install Date *: //p')
+  hits+="$name"$'\t'"$ver"$'\t'"$when"$'\n'
+done < <("$SENTRY_BIN_PACMAN" -Qm 2>/dev/null)
+
+printf '%s' "$hits" | "$SENTRY_BIN_JQ" -R -s -c --arg at "$(sentry_file_time "$LIST")" \
+  --argjson stale "$stale" --argjson checked "$checked" '
+  (split("\n") | map(select(length > 0) | split("\t") | {name: .[0], version: .[1], installed: .[2]})) as $h
+  | {ok:true, source:"aur", checkedAt:$at, checked:$checked, count:($h|length), stale:$stale, hits:$h}'

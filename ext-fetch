@@ -1,0 +1,205 @@
+#!/bin/bash
+
+# Editor and browser extensions: the code you let run with your editor's or
+# browser's full access, and the target of the 2025-26 GlassWorm campaign.
+#
+# Editors (VS Code, Code - OSS, VSCodium, Cursor, Windsurf, Insiders):
+#   malicious    installed id is on the malicious-extension list VS Code
+#                itself downloads (main.vscode-cdn.net/extensions/
+#                marketplace.json, free, cached daily). It covers the Visual
+#                Studio Marketplace; Open VSX removals may be missing.
+#   hidden-code  a .js/.cjs/.mjs file holds a run of 20+ invisible Unicode
+#                variation selectors — the way GlassWorm hid its payload.
+#                Emoji use them one at a time, so long runs are rare. Matched
+#                with jq's Unicode regex (grep -P can't be relied on: Omarchy's
+#                grep is ugrep). Results are kept per extension folder and
+#                its modification time, so only new versions are rescanned.
+# Browsers:
+#   sideloaded   a Chromium/Brave/Chrome extension loaded unpacked or from the
+#                command line from outside the system and Omarchy folders
+#   unsigned     a Firefox/LibreWolf/Zen/Floorp extension with no valid
+#                Mozilla signature (only possible with signing turned off)
+#
+# Nothing is sent anywhere: the list is downloaded whole and compared here.
+#
+# Usage: ext-fetch [--force]
+# Prints {"ok":true,"source":"ext","count":N,"bad":N,"listSize":N,"stale":bool,
+#         "editors":[{editor,count}],"browsers":[{browser,count}],"findings":[...]}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+readonly URL="${SENTRY_TEST_EXT_URL:-https://main.vscode-cdn.net/extensions/marketplace.json}"
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+readonly LIST="$CACHE_DIR/ext-malicious.json"
+readonly TTL=86400
+readonly MAX_BYTES=8388608
+readonly H="${SENTRY_TEST_HOME:-$HOME}"
+readonly SCANNED="$CACHE_DIR/ext-scanned.tsv"
+readonly BIN_FIND=/usr/bin/find
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"ext", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+# --- malicious list (lower-cased ids) -------------------------------------------
+stale=false list_ok=true
+if [[ ${1:-} == --force ]] || sentry_needs_refresh "$LIST" "$TTL"; then
+  tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+  if { if [[ -n ${SENTRY_TEST_EXT_FILE:-} ]]; then "$SENTRY_BIN_CAT" "$SENTRY_TEST_EXT_FILE"
+       else "$SENTRY_BIN_CURL" -fsSL --max-time 30 --max-filesize "$MAX_BYTES" "${SENTRY_CURL_HTTPS_ONLY[@]}" \
+              -A "$UA" "$URL" 2>/dev/null; fi; } |
+     "$SENTRY_BIN_JQ" -c '[.malicious[]? | strings | ascii_downcase] | unique' > "$tmp" 2>/dev/null &&
+     "$SENTRY_BIN_JQ" -e 'type == "array" and length > 0' "$tmp" >/dev/null 2>&1; then
+    "$SENTRY_BIN_MV" -f "$tmp" "$LIST"
+  else
+    "$SENTRY_BIN_RM" -f "$tmp"
+    if sentry_stale_cache_usable "$LIST"; then stale=true; else list_ok=false; fi
+  fi
+fi
+if $list_ok && sentry_safe_regular_file "$LIST"; then
+  malicious=$(<"$LIST")
+else
+  malicious='[]'; list_ok=false
+fi
+
+findings=""
+finding() { # kind where id version detail
+  findings+=$("$SENTRY_BIN_JQ" -cn --arg k "$1" --arg w "$2" --arg i "$3" --arg v "$4" --arg d "$5" \
+    '{kind:$k, where:$w, id:$i, version:$v, detail:$d}')$'\n'
+}
+summary=""
+
+# --- editors ----------------------------------------------------------------------
+# A run of 20+ variation selectors (U+FE00-FE0F, U+E0100-E01EF).
+readonly HIDDEN='[\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]{20,}'
+
+# Previous results: folder \t mtime \t first hit (empty = clean).
+declare -A prev_mtime=() prev_hit=()
+if sentry_safe_regular_file "$SCANNED"; then
+  while IFS=$'\t' read -r f m h; do [[ -n $f ]] && { prev_mtime[$f]=$m; prev_hit[$f]=$h; }; done < "$SCANNED"
+fi
+scanned_out=""
+
+# folder → first file holding hidden code, relative to the folder, or nothing
+scan_hidden() {
+  local loc=$1 m
+  m=$("$SENTRY_BIN_STAT" -c %Y "$loc" 2>/dev/null) || return 0
+  if [[ ${prev_mtime[$loc]:-} == "$m" ]]; then
+    scanned_out+="$loc"$'\t'"$m"$'\t'"${prev_hit[$loc]}"$'\n'
+    printf '%s' "${prev_hit[$loc]}"; return 0
+  fi
+  local hit
+  hit=$("$SENTRY_BIN_TIMEOUT" 60 "$BIN_FIND" "$loc" -type f \( -name '*.js' -o -name '*.cjs' -o -name '*.mjs' \) \
+      -size -20M -exec "$SENTRY_BIN_JQ" -rR --arg re "$HIDDEN" 'select(test($re)) | input_filename' {} + 2>/dev/null |
+    "$SENTRY_BIN_HEAD" -n1)
+  hit=${hit#"$loc"/}
+  scanned_out+="$loc"$'\t'"$m"$'\t'"$hit"$'\n'
+  printf '%s' "$hit"
+}
+
+for pair in "VS Code:.vscode" "VS Code Insiders:.vscode-insiders" "Code - OSS:.vscode-oss" \
+            "VSCodium:.vscode-oss-codium" "Cursor:.cursor" "Windsurf:.windsurf"; do
+  editor=${pair%%:*}; dir="$H/${pair#*:}/extensions"
+  [[ -d $dir ]] || continue
+  # extensions.json lists what is installed; older installs only have folders.
+  if [[ -r $dir/extensions.json ]]; then
+    exts=$("$SENTRY_BIN_JQ" -r '.[]? | [(.identifier.id // ""), (.version // ""), (.location.path // .relativeLocation // "")] | @tsv' \
+      "$dir/extensions.json" 2>/dev/null)
+  else
+    exts=""
+  fi
+  if [[ -z $exts ]]; then
+    for d in "$dir"/*/; do
+      d=${d%/}; b=${d##*/}
+      [[ $b =~ ^(.+)-([0-9][^-]*)$ ]] && exts+="${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"$d"$'\n'
+    done
+  fi
+  n=0
+  while IFS=$'\t' read -r id version loc; do
+    [[ -n $id ]] || continue
+    n=$((n + 1))
+    lid=${id,,}
+    if "$SENTRY_BIN_JQ" -e --arg id "$lid" 'index($id) != null' <<<"$malicious" >/dev/null 2>&1; then
+      finding malicious "$editor" "$id" "$version" "On Microsoft's list of malicious extensions — uninstall it and change passwords and tokens it could reach"
+    fi
+    [[ $loc == /* ]] || loc="$dir/$loc"
+    if [[ -d $loc ]] && ! [[ -L $loc ]]; then
+      # Runs in this shell (not $(...)) so scanned_out keeps what it learned.
+      scan_hidden "$loc" > "$CACHE_DIR/.ext-hit" 2>/dev/null
+      hit=$(<"$CACHE_DIR/.ext-hit")
+      [[ -n $hit ]] && finding hidden-code "$editor" "$id" "$version" "Hidden invisible-character code (GlassWorm technique) in $hit"
+    fi
+  done <<<"$exts"
+  summary+=$("$SENTRY_BIN_JQ" -cn --arg e "$editor" --argjson n "$n" '{kind:"editor", name:$e, count:$n}')$'\n'
+done
+
+# Save what was scanned (only folders still installed are kept).
+"$SENTRY_BIN_RM" -f "$CACHE_DIR/.ext-hit"
+if tmp=$(sentry_mktemp "$CACHE_DIR"); then
+  printf '%s' "$scanned_out" > "$tmp" && "$SENTRY_BIN_MV" -f "$tmp" "$SCANNED"
+fi
+
+# --- Chromium-family browsers ---------------------------------------------------------
+# Preferences location codes: 1 store, 2/3/6/7/9 external or policy, 4 unpacked
+# (developer mode), 5/10 built in, 8 command line (--load-extension).
+for pair in "Chromium:.config/chromium" "Brave:.config/BraveSoftware/Brave-Browser" \
+            "Chrome:.config/google-chrome" "Vivaldi:.config/vivaldi" "Edge:.config/microsoft-edge"; do
+  browser=${pair%%:*}; base="$H/${pair#*:}"
+  [[ -d $base ]] || continue
+  n=0
+  # Preferences and Secure Preferences can both list the same extension:
+  # count and report each one once per profile.
+  declare -A seen_ext=()
+  for pref in "$base"/*/Preferences "$base"/*/"Secure Preferences"; do
+    [[ -r $pref ]] || continue
+    profile=${pref%/*}
+    while IFS=$'\t' read -r id loc path name; do
+      [[ -n $id && -z ${seen_ext[$profile/$id]:-} ]] || continue
+      seen_ext[$profile/$id]=1
+      n=$((n + 1))
+      [[ $loc == 4 || $loc == 8 ]] || continue
+      case $path in
+        /usr/*|/opt/*|"$H"/.local/share/omarchy/*) continue ;;
+      esac
+      finding sideloaded "$browser" "$id" "" "${name:-Unnamed extension} is loaded from $path, outside the store — check you put it there"
+    done < <("$SENTRY_BIN_JQ" -r '.extensions.settings? // {} | to_entries[]
+        | select((.value.location // 0) != 5 and (.value.location // 0) != 10)
+        | [.key, (.value.location // 0 | tostring), (.value.path // ""), (.value.manifest.name // "" | .[0:60])] | @tsv' "$pref" 2>/dev/null)
+  done
+  unset seen_ext
+  summary+=$("$SENTRY_BIN_JQ" -cn --arg e "$browser" --argjson n "$n" '{kind:"browser", name:$e, count:$n}')$'\n'
+done
+
+# --- Firefox-family browsers ----------------------------------------------------------
+# extensions.json signedState: 2+ signed (3 system, 4 privileged), 0 missing,
+# -1 unknown, -2 broken. Only profile-installed add-ons are judged.
+for pair in "Firefox:.mozilla/firefox" "LibreWolf:.librewolf" "Zen:.zen" "Floorp:.floorp"; do
+  browser=${pair%%:*}; base="$H/${pair#*:}"
+  [[ -d $base ]] || continue
+  n=0
+  for ej in "$base"/*/extensions.json; do
+    [[ -r $ej ]] || continue
+    while IFS=$'\t' read -r id version signed name; do
+      [[ -n $id ]] || continue
+      n=$((n + 1))
+      [[ $signed =~ ^-?[0-9]+$ ]] && (( signed < 2 )) || continue
+      finding unsigned "$browser" "$id" "$version" "${name:-Unnamed add-on} has no valid Mozilla signature — check you installed it on purpose"
+    done < <("$SENTRY_BIN_JQ" -r '.addons[]? | select(.type == "extension" and .location == "app-profile")
+        | [(.id // ""), (.version // ""), (.signedState // 2 | tostring), (.defaultLocale.name // "" | .[0:60])] | @tsv' "$ej" 2>/dev/null)
+  done
+  summary+=$("$SENTRY_BIN_JQ" -cn --arg e "$browser" --argjson n "$n" '{kind:"browser", name:$e, count:$n}')$'\n'
+done
+
+printf '%s' "$findings" | "$SENTRY_BIN_JQ" -sc --arg sum "$summary" --argjson mal "$malicious" \
+  --argjson stale "$stale" --argjson listOk "$list_ok" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  ($sum | split("\n") | map(select(length > 0) | fromjson)) as $s
+  | {ok: true, source: "ext", checkedAt: $at, stale: $stale, listOk: $listOk,
+     failed: (if $listOk then 0 else 1 end), listSize: ($mal | length),
+     count: length, bad: (map(select(.kind == "malicious" or .kind == "hidden-code")) | length),
+     editors: [$s[] | select(.kind == "editor") | {editor: .name, count}],
+     browsers: [$s[] | select(.kind == "browser") | {browser: .name, count}],
+     findings: .}' 2>/dev/null || die "could not assemble the results"

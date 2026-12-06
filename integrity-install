@@ -1,0 +1,76 @@
+#!/bin/bash
+
+# Installs (or removes) the weekly package file integrity check, which has to
+# run as root to read every file. Run it yourself with sudo:
+#
+#   sudo ~/.config/omarchy/plugins/cyber.sentry/integrity-install
+#   sudo ~/.config/omarchy/plugins/cyber.sentry/integrity-install --uninstall
+#
+# It copies integrity-check to /usr/local/lib/cyber-sentry/ owned by root, so
+# the timer never runs a file from your home folder (anything running as you
+# could change that file and so gain root). Results go to
+# /var/lib/cyber-sentry/integrity.json, readable by everyone; the panel reads
+# them with integrity-fetch. The service has no network access and a
+# read-only view of the system apart from that one folder.
+
+set -euo pipefail
+export PATH=/usr/bin
+
+[[ $(/usr/bin/id -u) == 0 ]] || { echo "Run this with sudo." >&2; exit 1; }
+
+readonly LIB=/usr/local/lib/cyber-sentry
+readonly UNIT=/etc/systemd/system/cyber-sentry-integrity
+
+if [[ ${1:-} == --uninstall ]]; then
+  systemctl disable --now cyber-sentry-integrity.timer 2>/dev/null || true
+  rm -f "$UNIT.service" "$UNIT.timer"
+  rm -rf "$LIB" /var/lib/cyber-sentry
+  systemctl daemon-reload
+  echo "Removed the integrity check."
+  exit 0
+fi
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/integrity-check"
+[[ -f $src && ! -L $src ]] || { echo "integrity-check not found next to this script." >&2; exit 1; }
+
+install -d -o root -g root -m 0755 "$LIB"
+install -o root -g root -m 0755 "$src" "$LIB/integrity-check"
+
+cat > "$UNIT.service" <<'UNIT'
+[Unit]
+Description=Cyber Sentry: check installed package files against pacman's records
+Documentation=file:///usr/local/lib/cyber-sentry/integrity-check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cyber-sentry/integrity-check
+Nice=19
+IOSchedulingClass=idle
+# Reading every installed file fills the page cache; cap it so the check
+# does not push your open programs' cached data out of memory.
+MemoryHigh=512M
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+StateDirectory=cyber-sentry
+UNIT
+
+cat > "$UNIT.timer" <<'UNIT'
+[Unit]
+Description=Cyber Sentry: weekly package file integrity check
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now cyber-sentry-integrity.timer
+echo "Installed. Running the first check now in the background (a minute or so)…"
+systemctl start --no-block cyber-sentry-integrity.service
