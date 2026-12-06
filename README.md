@@ -8,10 +8,15 @@ It correlates live security data against the packages actually installed on this
 
 <p align="center">
   <img src="screenshots/exploited.png" width="380" alt="Exploited tab: CISA KEV entries with composite risk badges and EPSS scores">
+  <img src="screenshots/host.png" width="380" alt="Host tab: package signatures, firewall, open ports, Secure Boot and disk encryption checks">
+  <img src="screenshots/host-detail.png" width="380" alt="Host detail view: what a check looks at and why it matters">
+  <img src="screenshots/dev-programs.png" width="380" alt="Dev tab: Go programs with known vulnerabilities (names blurred)">
   <img src="screenshots/alerts.png" width="380" alt="Alerts tab: NCSC-NL vendor security advisories">
-  <img src="screenshots/foreign.png" width="380" alt="Foreign tab: AUR and Flatpak packages not covered by Arch Security Tracker">
-  <img src="screenshots/cve-detail.png" width="380" alt="CVE detail overlay with description, references, and a Copy report button">
+  <img src="screenshots/foreign.png" width="380" alt="Foreign tab: AUR and Flatpak packages not covered by Arch Security Tracker (names blurred)">
+  <img src="screenshots/cve-detail.png" width="380" alt="CVE detail overlay with severity, CISA triage, references, and a Copy report button">
 </p>
+
+<sub>Package and program names in the Dev and Foreign screenshots are blurred.</sub>
 
 ## What it watches
 
