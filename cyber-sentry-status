@@ -69,8 +69,9 @@ fi
 if [[ $arch_ok == "true" ]]; then
   echo
   echo "${bold}Top affected packages:${reset}"
-  "$SENTRY_BIN_JQ" -r '.advisories | sort_by(-({"Critical":3,"High":2,"Medium":1,"Low":0}[.severity] // -1)) | .[:5][] |
-    "  " + .severity + "  " + .packages + (if .fixed != "" then "  (fix " + .fixed + ")" else "  (no fix released)" end)' \
+  "$SENTRY_BIN_JQ" -r 'def clean: tostring | explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode;
+    .advisories | sort_by(-({"Critical":3,"High":2,"Medium":1,"Low":0}[.severity] // -1)) | .[:5][] |
+    "  " + (.severity | clean) + "  " + (.packages | clean) + (if .fixed != "" then "  (fix " + (.fixed | clean) + ")" else "  (no fix released)" end)' \
     <<<"$arch_json"
 fi
 

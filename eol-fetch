@@ -1,0 +1,152 @@
+#!/bin/bash
+
+# Installed software that no longer gets security fixes. CVE feeds can't say
+# this: once a release line is end-of-life, its new holes are never fixed or
+# even checked against it.
+#
+# Sources of installed versions (all local, read-only):
+#   pacman   products endoflife.date links to a Repology name equal to an
+#            installed package name, plus a short list of known renames
+#            (linux-lts → linux, electron43 → electron 43, docker →
+#            docker-engine, qt6-base → qt, nodejs-lts-* → nodejs, …)
+#   mise     real install folders under ~/.local/share/mise/installs/
+#            {node,python,ruby,go}/<version> (alias symlinks are skipped)
+#   flatpak  runtimes that `flatpak info` marks End-of-life (when installed)
+#
+# Release data: https://endoflife.date/api/v1/products/full (free, no key),
+# reduced to {product: {repology:[..], releases:[{name,isEol,eolFrom}]}} and
+# cached for a day.
+#
+# Usage: eol-fetch [--force]
+# Prints {"ok":true,"source":"eol","count":N,"soon":N,"checkedAt":...,
+#         "items":[{name,source,version,product,cycle,eol,eolFrom,soon}],
+#         "matched":N}
+# or {"ok":false,"error":"..."} — exiting 0 either way. count = items already
+# end-of-life; soon = items whose end-of-life is within 90 days.
+
+set -uo pipefail
+
+readonly URL="${SENTRY_TEST_EOL_URL:-https://endoflife.date/api/v1/products/full}"
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+readonly MAP="$CACHE_DIR/eol-products.json"
+readonly TTL=86400
+readonly MAX_BYTES=33554432
+readonly SOON_DAYS=90
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly BIN_FLATPAK="${SENTRY_TEST_FLATPAK:-/usr/bin/flatpak}"
+readonly MISE_DIR="${SENTRY_TEST_MISE_DIR:-$HOME/.local/share/mise/installs}"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"eol", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+stale=false
+if [[ ${1:-} == --force ]] || sentry_needs_refresh "$MAP" "$TTL"; then
+  raw=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+  red=$(sentry_mktemp "$CACHE_DIR") || { "$SENTRY_BIN_RM" -f "$raw"; die "could not create a secure temp file"; }
+  if { if [[ -n ${SENTRY_TEST_EOL_FILE:-} ]]; then "$SENTRY_BIN_CAT" "$SENTRY_TEST_EOL_FILE" > "$raw"
+       else "$SENTRY_BIN_CURL" -fsSL --max-time 60 --max-filesize "$MAX_BYTES" "${SENTRY_CURL_HTTPS_ONLY[@]}" \
+              -A "$UA" "$URL" -o "$raw" 2>/dev/null; fi; } &&
+     "$SENTRY_BIN_JQ" -c '
+       [.result[]? | objects | select((.name // "") | type == "string" and length > 0)
+        | {key: .name, value: {
+            repology: [(.identifiers // [])[]? | select(.type == "repology") | .id | strings],
+            releases: [(.releases // [])[]? | objects
+              | {name: (.name // "" | tostring), isEol: (.isEol == true), eolFrom: (.eolFrom // null)}]}}]
+       | from_entries' "$raw" > "$red" 2>/dev/null &&
+     "$SENTRY_BIN_JQ" -e 'type == "object" and length > 20' "$red" >/dev/null 2>&1; then
+    "$SENTRY_BIN_MV" -f "$red" "$MAP"
+  else
+    "$SENTRY_BIN_RM" -f "$red"
+    sentry_stale_cache_usable "$MAP" || { "$SENTRY_BIN_RM" -f "$raw"; die "endoflife.date is unreachable"; }
+    stale=true
+  fi
+  "$SENTRY_BIN_RM" -f "$raw"
+fi
+sentry_safe_regular_file "$MAP" || die "end-of-life data is not safe to read"
+
+# --- installed versions: "source\tname\tversion\tproduct\tcycle-hint" --------
+# cycle-hint is set only when the package name itself pins the release line.
+installed=""
+add() { installed+="$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"${5:-}"$'\n'; }
+
+# Products endoflife.date names by Repology id, for exact package-name matches.
+mapfile -t repology < <("$SENTRY_BIN_JQ" -r 'to_entries[] | .key as $p | .value.repology[] | "\(.)\t\($p)"' "$MAP" 2>/dev/null)
+declare -A by_repology=()
+for line in "${repology[@]}"; do by_repology[${line%%$'\t'*}]=${line#*$'\t'}; done
+
+while read -r name version; do
+  [[ -n $name && -n $version ]] || continue
+  product="" hint=""
+  case $name in
+    linux|linux-lts|linux-zen|linux-hardened|linux-rt|linux-rt-lts) product=linux ;;
+    electron) product=electron ;;
+    electron[0-9]*) [[ ${name#electron} =~ ^[0-9]+$ ]] && { product=electron; hint=${name#electron}; } ;;
+    nodejs|nodejs-lts-*) product=nodejs ;;
+    docker) product=docker-engine ;;
+    qt5-base|qt6-base) product=qt ;;
+    go|postgresql|mariadb|php|nginx|redis|valkey|mysql) product=$name ;;
+    mongodb|mongodb-bin) product=mongodb ;;
+  esac
+  [[ -z $product && -n ${by_repology[$name]:-} ]] && product=${by_repology[$name]}
+  [[ -n $product ]] && add pacman "$name" "$version" "$product" "$hint"
+done < <("$SENTRY_BIN_PACMAN" -Q 2>/dev/null)
+
+for tool in node python ruby go; do
+  case $tool in node) product=nodejs ;; *) product=$tool ;; esac
+  for d in "$MISE_DIR/$tool"/*/; do
+    d=${d%/}
+    [[ -d $d && ! -L $d ]] || continue
+    v=${d##*/}
+    [[ $v =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+    add mise "$tool" "$v" "$product"
+  done
+done
+
+flatpak_eol=""
+if [[ -x $BIN_FLATPAK ]]; then
+  while IFS= read -r ref; do
+    [[ -n $ref ]] || continue
+    eolmsg=$("$SENTRY_BIN_TIMEOUT" 10 "$BIN_FLATPAK" info "$ref" 2>/dev/null |
+      "$SENTRY_BIN_SED" -nE 's/^[[:space:]]*End-of-life:[[:space:]]*(.*)$/\1/p' | "$SENTRY_BIN_HEAD" -n1)
+    [[ -n $eolmsg ]] && flatpak_eol+="$ref"$'\t'"$eolmsg"$'\n'
+  done < <("$SENTRY_BIN_TIMEOUT" 20 "$BIN_FLATPAK" list --runtime --columns=ref 2>/dev/null)
+fi
+
+# --- match each version to a release line ---------------------------------------
+# A version belongs to the longest release name it equals or starts with
+# followed by "."; epoch ("1:") and pkgrel ("-2") are stripped first. An
+# unknown line (newer than the data, or unparseable) is left out rather than
+# guessed.
+today=$("$SENTRY_BIN_DATE" -u +%F)
+soon_limit=$("$SENTRY_BIN_DATE" -u -d "+$SOON_DAYS days" +%F)
+printf '%s' "$installed" | "$SENTRY_BIN_JQ" -R -s -c --slurpfile map "$MAP" \
+  --arg today "$today" --arg soon "$soon_limit" --arg flat "$flatpak_eol" \
+  --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" --argjson stale "$stale" '
+  ($map[0]) as $m
+  | [ split("\n")[] | select(length > 0) | split("\t")
+      | {source: .[0], name: .[1], raw: .[2], product: .[3], hint: (.[4] // "")}
+      | .version = (.raw | sub("^[0-9]+:"; "") | sub("-[^-]*$"; ""))
+      | . as $i
+      | ($m[$i.product].releases // []) as $rels
+      | ([ $rels[] | select(
+            .name as $n |
+            if $i.hint != "" then $n == $i.hint
+            else ($i.version == $n or ($i.version | startswith($n + "."))) end) ]
+         | max_by(.name | length)) as $r
+      | select($r != null)
+      | {name: $i.name, source: $i.source, version: $i.version, product: $i.product, cycle: $r.name,
+         eol: ($r.isEol or (($r.eolFrom // "9999") <= $today)),
+         eolFrom: $r.eolFrom,
+         soon: ((($r.isEol or (($r.eolFrom // "9999") <= $today)) | not) and (($r.eolFrom // "9999") <= $soon))} ]
+  | unique_by([.source, .name, .version]) as $all
+  | ($flat | split("\n") | map(select(length > 0) | split("\t")
+      | {name: .[0], source: "flatpak", version: (.[0] | split("/") | .[-1]), product: "flatpak runtime",
+         cycle: (.[0] | split("/") | .[-1]), eol: true, eolFrom: null, note: .[1], soon: false})) as $fl
+  | ($all | map(select(.eol or .soon))) + $fl
+  | {ok: true, source: "eol", checkedAt: $at, stale: $stale,
+     count: (map(select(.eol)) | length), soon: (map(select(.soon)) | length),
+     matched: ($all | length) + ($fl | length), items: .}' 2>/dev/null || die "could not match installed software"

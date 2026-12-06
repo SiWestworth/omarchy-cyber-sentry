@@ -1,0 +1,33 @@
+#!/bin/bash
+
+# Lists your own running programs that still use a library an update has
+# replaced. Reads only what your user can read; never asks for admin rights,
+# so programs run by the system or other users are not covered.
+#
+# Usage: restart-fetch
+# Prints {"ok":true,"source":"restart",...,"programs":[...]} or {"ok":false,"error":...}
+
+set -uo pipefail
+
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly PROC="${SENTRY_TEST_PROC:-/proc}"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"restart", error:$m}'; exit 0; }
+
+readable=0 names=""
+for d in "$PROC"/[0-9]*; do
+  sentry_owned_by_us "$d" || continue
+  { maps=$(<"$d/maps"); } 2>/dev/null || continue
+  [[ -n $maps ]] || continue
+  readable=$((readable + 1))
+  if "$SENTRY_BIN_GREP" -qE ' /usr/lib/.*\.so[^/]* \(deleted\)$' <<<"$maps"; then
+    { read -r name < "$d/comm"; } 2>/dev/null && names+="$name"$'\n'
+  fi
+done
+(( readable > 0 )) || die "could not read any running programs"
+
+printf '%s' "$names" | "$SENTRY_BIN_JQ" -R -s -c --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  (split("\n") | map(select(length > 0)) | unique) as $p
+  | {ok:true, source:"restart", checkedAt:$at, count:($p|length), programs:$p[:20]}'

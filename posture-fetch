@@ -1,0 +1,393 @@
+#!/bin/bash
+
+# Local host-posture checks: how well this machine itself is set up, as
+# opposed to which installed packages have known vulnerabilities. Every check
+# reads only what a normal user can read and runs in well under a second; no
+# network access, no admin rights.
+#
+#   siglevel     pacman repos that don't require signed packages
+#   firewall     whether any firewall service is actually on
+#   ports        TCP services reachable from other machines
+#   secureboot   Secure Boot state, and firmware left in Setup Mode
+#   encryption   whether /, /home and swap sit on an encrypted device
+#   kernel       kernel lockdown and hardening sysctls
+#   ssh          sshd password/root logins (only when sshd is running)
+#   ioc          leftovers of the 2025 AUR malware, and /etc/ld.so.preload
+#   persistence  new autostart/service/hook entries since you last accepted
+#
+# Each check is {id,label,status,detail}; status is one of
+#   ok · info (a suggestion, not counted) · warn · bad · unknown
+#
+# Usage: posture-fetch            run the checks
+#        posture-fetch --accept   record the current autostart entries as known
+# Prints {"ok":true,"source":"posture","count":<warn+bad>,"bad":<bad>,"checks":[...]}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+# Same rule as the lib: fixed absolute paths only. The SENTRY_TEST_* seams
+# let the test suite substitute fixtures; they are empty in production.
+readonly BIN_AWK=/usr/bin/awk
+readonly BIN_OD=/usr/bin/od
+readonly BIN_FIND=/usr/bin/find
+readonly BIN_COMM=/usr/bin/comm
+readonly BIN_SS="${SENTRY_TEST_SS:-/usr/bin/ss}"
+readonly BIN_SYSTEMCTL="${SENTRY_TEST_SYSTEMCTL:-/usr/bin/systemctl}"
+readonly BIN_FINDMNT="${SENTRY_TEST_FINDMNT:-/usr/bin/findmnt}"
+readonly BIN_LSBLK="${SENTRY_TEST_LSBLK:-/usr/bin/lsblk}"
+readonly BIN_IP="${SENTRY_TEST_IP:-/usr/bin/ip}"
+# Prefix for every system file read (/etc, /sys, /proc), so tests can point
+# the checks at a fixture tree.
+readonly R="${SENTRY_TEST_ROOT:-}"
+readonly STATE_DIR="${SENTRY_TEST_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/settings}"
+readonly BASELINE="$STATE_DIR/cyber-sentry-persistence.txt"
+readonly EFI_GUID=8be4df61-93ca-11d2-aa0d-00e098032b8c
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"posture", error:$m}'; exit 0; }
+
+checks=""
+add() { # id label status detail
+  checks+=$("$SENTRY_BIN_JQ" -cn --arg id "$1" --arg l "$2" --arg s "$3" --arg d "$4" \
+    '{id:$id, label:$l, status:$s, detail:$d}')$'\n'
+}
+
+# --- pacman signature policy ---------------------------------------------------
+# A repo's effective SigLevel is the [options] value with the repo's own
+# SigLevel applied on top, token by token (later tokens win). Only the
+# package half matters here: DatabaseOptional is Arch's own default.
+check_siglevel() {
+  local conf="$R/etc/pacman.conf" out
+  [[ -r $conf ]] || { add siglevel "Package signatures" unknown "Can't read /etc/pacman.conf"; return; }
+  out=$("$BIN_AWK" -v root="$R" '
+    function scan(file,   line, k, v, eq) {
+      while ((getline line < file) > 0) {
+        sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line)
+        if (line == "") continue
+        if (line ~ /^\[.*\]$/) { sec = substr(line, 2, length(line) - 2); if (sec != "options") repos[sec] = 1; continue }
+        eq = index(line, "="); if (!eq) continue
+        k = substr(line, 1, eq - 1); v = substr(line, eq + 1)
+        gsub(/[ \t]+/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (k == "SigLevel") { if (sec == "options") glob = glob " " v; else lvl[sec] = lvl[sec] " " v }
+        else if (k == "Include" && depth == 0 && v ~ /^\/etc\/pacman\.d\//) { depth++; scan(root v); depth-- }
+      }
+      close(file)
+    }
+    BEGIN {
+      sec = ""; glob = ""; depth = 0
+      scan(root "/etc/pacman.conf")
+      for (r in repos) {
+        n = split(glob " " lvl[r], t, /[ \t]+/); check = "required"; trust = "trusted"
+        for (i = 1; i <= n; i++) {
+          x = t[i]; sub(/^Package/, "", x)
+          if (t[i] ~ /^Database/) continue
+          if (x == "Never") check = "never"; else if (x == "Optional") check = "optional"; else if (x == "Required") check = "required"
+          else if (x == "TrustAll") trust = "all"; else if (x == "TrustedOnly") trust = "trusted"
+        }
+        printf "%s\t%s\t%s\n", r, check, trust
+      }
+    }')
+  local bad=() warn=() total=0 repo check trust
+  while IFS=$'\t' read -r repo check trust; do
+    [[ -n $repo ]] || continue
+    total=$((total + 1))
+    if [[ $check == never ]]; then bad+=("$repo: signatures never checked")
+    elif [[ $check == optional ]]; then warn+=("$repo: unsigned packages accepted")
+    elif [[ $trust == all ]]; then warn+=("$repo: any key is trusted (TrustAll)")
+    fi
+  done <<<"$out"
+  if (( ${#bad[@]} > 0 )); then
+    add siglevel "Package signatures" bad "$(IFS=';'; printf '%s' "${bad[*]}${warn[*]:+;${warn[*]}}" | "$SENTRY_BIN_SED" 's/;/; /g')"
+  elif (( ${#warn[@]} > 0 )); then
+    add siglevel "Package signatures" warn "$(IFS=';'; printf '%s' "${warn[*]}" | "$SENTRY_BIN_SED" 's/;/; /g')"
+  else
+    add siglevel "Package signatures" ok "All $total repos require signed packages from trusted keys"
+  fi
+}
+
+# --- firewall ---------------------------------------------------------------------
+firewall_on=false
+check_firewall() {
+  local names=(ufw nftables firewalld iptables) states i on=()
+  mapfile -t states < <("$BIN_SYSTEMCTL" is-active "${names[@]/%/.service}" 2>/dev/null)
+  for i in "${!names[@]}"; do
+    [[ ${states[i]:-} == active ]] || continue
+    if [[ ${names[i]} == ufw ]] && ! "$SENTRY_BIN_GREP" -qE '^\s*ENABLED\s*=\s*yes' "$R/etc/ufw/ufw.conf" 2>/dev/null; then
+      continue # the unit runs, but ufw itself is switched off
+    fi
+    on+=("${names[i]}")
+  done
+  if (( ${#on[@]} > 0 )); then
+    firewall_on=true
+    add firewall "Firewall" ok "${on[*]} is on"
+  elif [[ ${states[0]:-} == active ]]; then
+    add firewall "Firewall" warn "The ufw service runs but ufw is disabled (sudo ufw enable)"
+  else
+    add firewall "Firewall" warn "No firewall service is running (ufw, nftables, firewalld or iptables)"
+  fi
+}
+
+# --- TCP services reachable from other machines ----------------------------------
+# Loopback and container/VM bridge addresses (docker*, virbr*, br-*, podman*)
+# are local-only, so they are skipped. UDP is skipped too: on a desktop it is
+# almost always discovery (mDNS, DHCP) or VPN traffic.
+check_ports() {
+  local bridges line addr port iface proc exposed=()
+  bridges=$("$BIN_IP" -o addr show 2>/dev/null | "$BIN_AWK" '$2 ~ /^(docker|virbr|br-|podman|cni|veth)/ { split($4, a, "/"); print a[1] }')
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    read -r _ _ _ local_addr _ rest <<<"$line"
+    port=${local_addr##*:}; addr=${local_addr%:*}
+    iface=""; [[ $addr == *%* ]] && { iface=${addr#*%}; addr=${addr%%%*}; }
+    addr=${addr#[}; addr=${addr%]}
+    [[ $addr == 127.* || $addr == ::1 || $iface == lo ]] && continue
+    [[ $iface =~ ^(docker|virbr|br-|podman|cni|veth) ]] && continue
+    [[ -n $bridges ]] && "$SENTRY_BIN_GREP" -qxF -- "$addr" <<<"$bridges" && continue
+    proc=""; [[ $rest =~ \(\(\"([^\"]+)\" ]] && proc=" ${BASH_REMATCH[1]}"
+    exposed+=("$port$proc")
+  done < <("$BIN_SS" -tlnpH 2>/dev/null)
+  mapfile -t exposed < <(printf '%s\n' "${exposed[@]}" | "$SENTRY_BIN_SORT" -un | "$SENTRY_BIN_GREP" -v '^$')
+  if (( ${#exposed[@]} == 0 )); then
+    add ports "Open network ports" ok "No TCP services listen beyond this machine"
+  else
+    local list; list=$(IFS=','; printf '%s' "${exposed[*]}" | "$SENTRY_BIN_SED" 's/,/, /g')
+    if $firewall_on; then
+      add ports "Open network ports" info "TCP listening to the network: $list (the firewall decides who can reach them)"
+    else
+      add ports "Open network ports" warn "TCP listening to the network with no firewall: $list"
+    fi
+  fi
+}
+
+# --- Secure Boot -------------------------------------------------------------------
+efi_byte() { # name → 5th byte of the efivar (after the 4 attribute bytes)
+  local f="$R/sys/firmware/efi/efivars/$1-$EFI_GUID" b
+  [[ -r $f ]] || return 1
+  b=$("$BIN_OD" -An -tu1 -j4 -N1 "$f" 2>/dev/null) || return 1
+  b=${b//[[:space:]]/}; [[ -n $b ]] && printf '%s' "$b"
+}
+check_secureboot() {
+  if [[ ! -d $R/sys/firmware/efi ]]; then
+    add secureboot "Secure Boot" unknown "Not booted with UEFI, so Secure Boot doesn't apply"; return
+  fi
+  local sb setup
+  sb=$(efi_byte SecureBoot) || { add secureboot "Secure Boot" unknown "Firmware doesn't report Secure Boot"; return; }
+  setup=$(efi_byte SetupMode || echo 0)
+  if [[ $setup == 1 ]]; then add secureboot "Secure Boot" warn "Firmware is in Setup Mode: no keys are enrolled, so anything can enrol its own"
+  elif [[ $sb == 1 ]]; then add secureboot "Secure Boot" ok "On"
+  else add secureboot "Secure Boot" warn "Off: a tampered bootloader or kernel would still start (see sbctl)"
+  fi
+}
+
+# --- disk encryption -----------------------------------------------------------------
+on_crypt() { # mount source → 0 if a crypt device sits under it, 1 if not, 2 if unknown
+  local dev=${1%%[*}
+  [[ $dev == /dev/* ]] || return 2
+  local types; types=$("$BIN_LSBLK" -s -n -o TYPE "$dev" 2>/dev/null) || return 2
+  [[ -n $types ]] || return 2
+  "$SENTRY_BIN_GREP" -qx 'crypt' <<<"${types//[[:blank:]]/}" && return 0
+  return 1
+}
+check_encryption() {
+  local plain=() unknown=() checked=() src rootsrc homesrc name type
+  rootsrc=$("$BIN_FINDMNT" -n -o SOURCE / 2>/dev/null)
+  homesrc=$("$BIN_FINDMNT" -n -o SOURCE /home 2>/dev/null)
+  for pair in "/=$rootsrc" "/home=$homesrc"; do
+    name=${pair%%=*}; src=${pair#*=}
+    [[ -n $src ]] || continue
+    checked+=("$name")
+    on_crypt "$src"; case $? in 1) plain+=("$name") ;; 2) unknown+=("$name") ;; esac
+  done
+  if [[ -r $R/proc/swaps ]]; then
+    while read -r name type _; do
+      [[ $name == Filename || -z $name || $name == /dev/zram* ]] && continue
+      if [[ $type == file ]]; then src=$("$BIN_FINDMNT" -n -o SOURCE --target "$name" 2>/dev/null); else src=$name; fi
+      checked+=("swap")
+      on_crypt "$src"; case $? in 1) plain+=("swap $name") ;; 2) unknown+=("swap $name") ;; esac
+    done < "$R/proc/swaps"
+  fi
+  if (( ${#plain[@]} > 0 )); then
+    add encryption "Disk encryption" warn "Not encrypted: ${plain[*]} — a lost or stolen laptop exposes its data"
+  elif (( ${#unknown[@]} > 0 )); then
+    add encryption "Disk encryption" unknown "Couldn't tell for: ${unknown[*]} (not a plain block device)"
+  elif (( ${#checked[@]} > 0 )); then
+    add encryption "Disk encryption" ok "$(printf '%s\n' "${checked[@]}" | "$SENTRY_BIN_SORT" -u | "$SENTRY_BIN_PASTE" -sd, | "$SENTRY_BIN_SED" 's/,/, /g') encrypted"
+  else
+    add encryption "Disk encryption" unknown "Couldn't find the root filesystem"
+  fi
+}
+
+# --- kernel hardening ------------------------------------------------------------------
+sysctl_val() { local v; { v=$(<"$R/proc/sys/$1"); } 2>/dev/null && printf '%s' "$v"; }
+check_kernel() {
+  local weak=() tips=() v lock
+  # Arch and systemd turn these on; 0 means something switched them off.
+  for k in fs/protected_symlinks fs/protected_hardlinks fs/protected_fifos fs/protected_regular kernel/yama/ptrace_scope; do
+    v=$(sysctl_val "$k") || continue
+    [[ $v == 0 ]] && weak+=("${k//\//.}=0")
+  done
+  # Worthwhile extras that a stock kernel leaves off: suggestions only.
+  v=$(sysctl_val kernel/kptr_restrict) && [[ $v == 0 ]] && tips+=("kernel.kptr_restrict=1 hides kernel addresses")
+  v=$(sysctl_val kernel/dmesg_restrict) && [[ $v == 0 ]] && tips+=("kernel.dmesg_restrict=1 hides the kernel log from users")
+  v=$(sysctl_val kernel/unprivileged_bpf_disabled) && [[ $v == 0 ]] && tips+=("kernel.unprivileged_bpf_disabled=1")
+  { lock=$(<"$R/sys/kernel/security/lockdown"); } 2>/dev/null &&
+    [[ $lock == *"[none]"* ]] && tips+=("kernel lockdown is off (lockdown=integrity on the kernel command line)")
+  if (( ${#weak[@]} > 0 )); then
+    add kernel "Kernel hardening" warn "Protections switched off: ${weak[*]}"
+  elif (( ${#tips[@]} > 0 )); then
+    add kernel "Kernel hardening" info "Defaults are intact. Optional: $(IFS=';'; printf '%s' "${tips[*]}" | "$SENTRY_BIN_SED" 's/;/; /g')"
+  else
+    add kernel "Kernel hardening" ok "Defaults intact, lockdown on"
+  fi
+}
+
+# --- sshd ------------------------------------------------------------------------------------
+# sshd uses the FIRST value it reads for each keyword; Arch's sshd_config
+# Includes sshd_config.d/*.conf at the top, so drop-ins win. Match blocks are
+# conditional, so reading stops there.
+check_ssh() {
+  local state; state=$("$BIN_SYSTEMCTL" is-active sshd.service 2>/dev/null)
+  if [[ $state != active ]]; then add ssh "SSH server" ok "Not running"; return; fi
+  local conf="$R/etc/ssh/sshd_config"
+  [[ -r $conf ]] || { add ssh "SSH server" unknown "Running, but its config can't be read"; return; }
+  local vals
+  vals=$("$BIN_AWK" -v root="$R" '
+    function scan(file,   line, k, v, n, f, i, files, cmd) {
+      while ((getline line < file) > 0) {
+        sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line)
+        if (line == "") continue
+        k = tolower(line); sub(/[ \t=].*/, "", k)
+        v = line; sub(/^[^ \t=]+[ \t]*=?[ \t]*/, "", v); v = tolower(v)
+        if (k == "match") { stop = 1; break }
+        if (k == "include" && depth == 0) {
+          n = split(v, f, /[ \t]+/)
+          for (i = 1; i <= n; i++) {
+            if (f[i] !~ /^\//) f[i] = "/etc/ssh/" f[i]
+            cmd = "/usr/bin/bash -c '\''shopt -s nullglob; for x in " root f[i] "; do printf \"%s\\n\" \"$x\"; done | /usr/bin/sort'\''"
+            while ((cmd | getline inc) > 0) { depth++; scan(inc); depth--; if (stop) break }
+            close(cmd)
+          }
+          if (stop) break
+          continue
+        }
+        if (!(k in seen)) seen[k] = v
+      }
+      close(file)
+    }
+    BEGIN {
+      depth = 0; stop = 0
+      scan(root "/etc/ssh/sshd_config")
+      print ("passwordauthentication" in seen ? seen["passwordauthentication"] : "yes")
+      print ("kbdinteractiveauthentication" in seen ? seen["kbdinteractiveauthentication"] : "yes")
+      print ("permitrootlogin" in seen ? seen["permitrootlogin"] : "prohibit-password")
+    }')
+  local pw kbd root_login issues=()
+  { read -r pw; read -r kbd; read -r root_login; } <<<"$vals"
+  [[ $root_login == yes ]] && issues+=("root can log in with a password")
+  [[ $pw == yes ]] && issues+=("password logins are allowed (PasswordAuthentication no)")
+  [[ $pw != yes && $kbd == yes ]] && issues+=("keyboard-interactive logins are allowed (KbdInteractiveAuthentication no)")
+  if (( ${#issues[@]} > 0 )); then
+    add ssh "SSH server" warn "Running and $(IFS=';'; printf '%s' "${issues[*]}" | "$SENTRY_BIN_SED" 's/;/; /g')"
+  else
+    add ssh "SSH server" ok "Running, keys only"
+  fi
+}
+
+# --- known-malware leftovers ------------------------------------------------------------
+# July 2025: AUR packages (firefox-patch-bin, librewolf-fix-bin, zen-browser-
+# patched-bin…) installed a remote-access trojan as rat-agent.service. Arch's
+# guidance was to look for that unit. A non-empty /etc/ld.so.preload injects a
+# library into every program and is a classic rootkit hook.
+check_ioc() {
+  local hits=() d f
+  for d in "$R/etc/systemd/system" "$R/usr/lib/systemd/system" "$R/etc/systemd/user" \
+           "$R/usr/lib/systemd/user" "$HOME/.config/systemd/user"; do
+    [[ -d $d ]] || continue
+    while IFS= read -r f; do hits+=("${f#"$R"}"); done < <("$BIN_FIND" "$d" -maxdepth 2 -name 'rat-agent*' 2>/dev/null)
+  done
+  [[ -s $R/etc/ld.so.preload ]] && hits+=("/etc/ld.so.preload is not empty")
+  if (( ${#hits[@]} > 0 )); then
+    add ioc "Malware leftovers" bad "Found: ${hits[*]} — disconnect, remove it, and change your passwords from another device"
+  else
+    add ioc "Malware leftovers" ok "No rat-agent service (2025 AUR malware) and no /etc/ld.so.preload"
+  fi
+}
+
+# --- persistence: autostart entries new since last accepted -----------------------------
+# Lists every place a program can make itself start automatically. Files a
+# package installed are left out (package changes are what the other checks
+# cover); what remains is what you or something you ran added by hand.
+persistence_entries() {
+  local d f
+  {
+    for d in "$R/etc/systemd/system" "$R/etc/systemd/user" "$R/etc/xdg/autostart" \
+             "$R/etc/pacman.d/hooks" "$R/etc/profile.d"; do
+      [[ -d $d ]] || continue
+      "$BIN_FIND" "$d" -maxdepth 2 \( -type f -o -type l \) 2>/dev/null | while IFS= read -r f; do
+        f=${f#"$R"}
+        printf 'system %s\n' "$f"
+      done
+    done
+    [[ -e $R/etc/ld.so.preload ]] && printf 'system /etc/ld.so.preload\n'
+    for d in "$HOME/.config/systemd/user" "$HOME/.config/autostart"; do
+      [[ -d $d ]] || continue
+      "$BIN_FIND" "$d" -maxdepth 2 \( -type f -o -type l \) 2>/dev/null | while IFS= read -r f; do
+        printf 'user %s\n' "${f/#$HOME/\~}"
+      done
+    done
+    if [[ -d $HOME/.config/hypr ]]; then
+      "$BIN_FIND" "$HOME/.config/hypr" -maxdepth 3 -name '*.conf' -type f 2>/dev/null | "$SENTRY_BIN_SORT" | while IFS= read -r f; do
+        "$SENTRY_BIN_GREP" -hE '^[[:space:]]*exec(-once)?[[:space:]]*=' "$f" 2>/dev/null |
+          "$SENTRY_BIN_SED" -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^/hyprland /'
+      done
+    fi
+  } | "$BIN_AWK" '
+    NR == FNR { own[$0] = 1; next }
+    $1 == "system" && (substr($0, 8) in own) { next }
+    { print }' <("$SENTRY_BIN_PACMAN" -Qlq 2>/dev/null) - | LC_ALL=C "$SENTRY_BIN_SORT" -u
+}
+check_persistence() {
+  local current new
+  current=$(persistence_entries)
+  if ! [[ -e $BASELINE ]]; then
+    write_baseline "$current" || { add persistence "Autostart entries" unknown "Couldn't save the list of known entries"; return; }
+    add persistence "Autostart entries" ok "Recorded $(printf '%s' "$current" | "$SENTRY_BIN_GREP" -c .) entries; new ones will be flagged"
+    return
+  fi
+  sentry_safe_regular_file "$BASELINE" || { add persistence "Autostart entries" unknown "The saved list is not safe to read"; return; }
+  new=$(LC_ALL=C "$BIN_COMM" -13 <(LC_ALL=C "$SENTRY_BIN_SORT" -u "$BASELINE") <(printf '%s\n' "$current" | "$SENTRY_BIN_GREP" .))
+  if [[ -n $new ]]; then
+    checks+=$("$SENTRY_BIN_JQ" -cn --arg d "$new" '{id:"persistence", label:"Autostart entries", status:"warn",
+      detail:"New since you last accepted — check you added these", entries:($d | split("\n") | map(select(length > 0)))}')$'\n'
+  else
+    add persistence "Autostart entries" ok "Nothing new since you last accepted"
+  fi
+}
+write_baseline() {
+  "$SENTRY_BIN_MKDIR" -p "$STATE_DIR" 2>/dev/null || return 1
+  sentry_owned_by_us "$STATE_DIR" || return 1
+  local tmp; tmp=$(sentry_mktemp "$STATE_DIR") || return 1
+  printf '%s\n' "$1" | "$SENTRY_BIN_GREP" . > "$tmp"
+  "$SENTRY_BIN_MV" -f "$tmp" "$BASELINE"
+}
+
+if [[ ${1:-} == --accept ]]; then
+  write_baseline "$(persistence_entries)" || die "couldn't save the list of known autostart entries"
+fi
+
+check_siglevel
+check_firewall
+check_ports
+check_secureboot
+check_encryption
+check_kernel
+check_ssh
+check_ioc
+check_persistence
+
+printf '%s' "$checks" | "$SENTRY_BIN_JQ" -sc --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  {ok:true, source:"posture", checkedAt:$at,
+   count: (map(select(.status == "warn" or .status == "bad")) | length),
+   bad: (map(select(.status == "bad")) | length),
+   checks:.}' 2>/dev/null || die "could not assemble the results"

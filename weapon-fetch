@@ -1,0 +1,135 @@
+#!/bin/bash
+
+# How weaponised each CVE is, from two free, keyless public indexes:
+#
+#   Metasploit  db/modules_metadata_base.json (~11 MB, refreshed weekly).
+#               Only "exploit" modules count, not scanners; the best module's
+#               rank is kept (600 Excellent · 500 Great · 400 Good ·
+#               300 Normal · 200 Average · 100 Low · 0 Manual).
+#   nuclei      cves.json (~2.5 MB, checked daily). A template means anyone can
+#               scan the internet for the bug. Its published checksum is
+#               compared first, so an unchanged file isn't downloaded again.
+#
+# Both are reduced to small CVE maps right after download; the big files are
+# not kept.
+#
+# Usage: weapon-fetch [--force]
+# Prints {"ok":true,"source":"weapon","count":N,"checkedAt":...,"stale":bool,
+#         "sources":{"metasploit":"ok|stale|error","nuclei":...},
+#         "matches":{"CVE-...":{"m":600,"mn":"module name","n":true}}}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+readonly MSF_URL="${SENTRY_TEST_MSF_URL:-https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json}"
+readonly NUC_URL="${SENTRY_TEST_NUCLEI_URL:-https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json}"
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+readonly MSF_MAP="$CACHE_DIR/weapon-msf.json"
+readonly NUC_MAP="$CACHE_DIR/weapon-nuclei.json"
+readonly NUC_SUM="$CACHE_DIR/weapon-nuclei.sum"
+readonly MSF_TTL=604800   # 7 days
+readonly NUC_TTL=86400    # 1 day
+readonly MAX_BYTES=67108864
+# How old a map may get before it is no longer trusted at all.
+readonly MAX_AGE=2592000  # 30 days
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"weapon", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+force=false; [[ ${1:-} == --force ]] && force=true
+
+# download URL → path of a private temp file, or fails
+download() {
+  local tmp; tmp=$(sentry_mktemp "$CACHE_DIR") || return 1
+  # Test seam: serve the feed from a local fixture folder by file name.
+  if [[ -n ${SENTRY_TEST_FEED_DIR:-} ]]; then
+    if [[ -s $SENTRY_TEST_FEED_DIR/${1##*/} ]] && "$SENTRY_BIN_CAT" "$SENTRY_TEST_FEED_DIR/${1##*/}" > "$tmp"; then
+      printf '%s' "$tmp"; return 0
+    fi
+    "$SENTRY_BIN_RM" -f "$tmp"; return 1
+  fi
+  if "$SENTRY_BIN_CURL" -fsSL --max-time 120 --max-filesize "$MAX_BYTES" \
+       "${SENTRY_CURL_HTTPS_ONLY[@]}" -A "$UA" "$1" -o "$tmp" 2>/dev/null && [[ -s $tmp ]]; then
+    printf '%s' "$tmp"
+  else
+    "$SENTRY_BIN_RM" -f "$tmp"; return 1
+  fi
+}
+
+# reduce RAW_FILE JQ_FILTER JQ_FLAGS DEST: writes DEST atomically if the
+# filter gives a non-empty object.
+reduce() {
+  local raw=$1 filter=$2 flags=$3 dest=$4 out
+  out=$(sentry_mktemp "$CACHE_DIR") || return 1
+  # shellcheck disable=SC2086
+  if "$SENTRY_BIN_JQ" $flags "$filter" "$raw" > "$out" 2>/dev/null &&
+     "$SENTRY_BIN_JQ" -e 'type == "object" and length > 0' "$out" >/dev/null 2>&1; then
+    "$SENTRY_BIN_MV" -f "$out" "$dest"
+  else
+    "$SENTRY_BIN_RM" -f "$out"; return 1
+  fi
+}
+
+msf_state=ok
+if $force || sentry_needs_refresh "$MSF_MAP" "$MSF_TTL"; then
+  if raw=$(download "$MSF_URL"); then
+    reduce "$raw" '
+      [ to_entries[]? | .value | objects | select(.type == "exploit")
+        | {rank: ((.rank // 0) | tonumber? // 0), name: (.name // "" | tostring | .[0:120]),
+           cves: [(.references // [])[]? | strings | select(test("^CVE-[0-9]{4}-[0-9]+$"))]}
+        | .cves[] as $c | {c: $c, rank, name} ]
+      | group_by(.c) | map(max_by(.rank) | {key: .c, value: {m: .rank, mn: .name}}) | from_entries' -c "$MSF_MAP" ||
+      msf_state=error
+    "$SENTRY_BIN_RM" -f "$raw"
+  else
+    msf_state=error
+  fi
+fi
+
+nuc_state=ok
+if $force || sentry_needs_refresh "$NUC_MAP" "$NUC_TTL"; then
+  # Skip the 2.5 MB download when the published checksum hasn't changed.
+  remote_sum=$("$SENTRY_BIN_CURL" -fsSL --max-time 20 --max-filesize 4096 "${SENTRY_CURL_HTTPS_ONLY[@]}" \
+    -A "$UA" "$NUC_URL-checksum.txt" 2>/dev/null | "$SENTRY_BIN_TR" -dc '0-9a-fA-F' | "$SENTRY_BIN_HEAD" -c 128)
+  local_sum=""; sentry_safe_regular_file "$NUC_SUM" && local_sum=$(<"$NUC_SUM")
+  if ! $force && [[ -n $remote_sum && $remote_sum == "$local_sum" ]] && sentry_safe_regular_file "$NUC_MAP"; then
+    /usr/bin/touch "$NUC_MAP"   # unchanged upstream: fresh again
+  elif raw=$(download "$NUC_URL"); then
+    # JSON Lines, one template per line.
+    if reduce "$raw" '[.[] | objects | .ID? // empty | strings | select(test("^CVE-[0-9]{4}-[0-9]+$"))]
+                      | unique | map({key: ., value: true}) | from_entries' "-cs" "$NUC_MAP"; then
+      [[ -n $remote_sum ]] && printf '%s' "$remote_sum" > "$NUC_SUM"
+    else
+      nuc_state=error
+    fi
+    "$SENTRY_BIN_RM" -f "$raw"
+  else
+    nuc_state=error
+  fi
+fi
+
+# A failed refresh falls back to the saved map if it is under 30 days old.
+usable() { sentry_safe_regular_file "$1" && ! sentry_needs_refresh "$1" "$MAX_AGE"; }
+stale=false
+if [[ $msf_state == error ]]; then usable "$MSF_MAP" && { msf_state=stale; stale=true; }; fi
+if [[ $nuc_state == error ]]; then usable "$NUC_MAP" && { nuc_state=stale; stale=true; }; fi
+usable "$MSF_MAP" || msf_state=error
+usable "$NUC_MAP" || nuc_state=error
+[[ $msf_state == error && $nuc_state == error ]] && die "Metasploit and nuclei indexes are both unavailable"
+
+msf_file="$MSF_MAP"; [[ $msf_state == error ]] && msf_file=/dev/null
+nuc_file="$NUC_MAP"; [[ $nuc_state == error ]] && nuc_file=/dev/null
+
+"$SENTRY_BIN_JQ" -c -n --slurpfile m "$msf_file" --slurpfile n "$nuc_file" \
+  --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" --argjson stale "$stale" \
+  --arg ms "$msf_state" --arg ns "$nuc_state" '
+  ($n[0] // {}) as $n
+  | reduce ($n | keys[]) as $c (($m[0] // {}); .[$c] = ((.[$c] // {}) + {n: true}))
+  | {ok: true, source: "weapon", count: length, checkedAt: $at, stale: $stale,
+     failed: ([$ms, $ns] | map(select(. == "error")) | length),
+     sources: {metasploit: $ms, nuclei: $ns}, matches: .}' 2>/dev/null ||
+  die "could not combine the exploit indexes"

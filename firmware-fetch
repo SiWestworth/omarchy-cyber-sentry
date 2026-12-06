@@ -1,0 +1,52 @@
+#!/bin/bash
+
+# Lists firmware updates found by fwupd. Never installs anything.
+#
+# Usage: firmware-fetch [--force]
+# Prints {"ok":true,"source":"firmware","available":bool,...,"updates":[...]}
+# or {"ok":false,"error":"..."}. "stale" means fwupd's own list is old.
+
+set -uo pipefail
+
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+readonly CACHE_FILE="$CACHE_DIR/firmware.json"
+readonly TTL="${SENTRY_FIRMWARE_TTL:-21600}"
+readonly META="${SENTRY_TEST_FWUPD_META:-/var/lib/fwupd/metadata/lvfs/firmware.xml.zst}"
+# fwupd itself calls its list old after 30 days; be a little stricter.
+readonly MAX_AGE=1209600
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"firmware", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
+  tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+  at=$("$SENTRY_BIN_DATE" -u +%FT%TZ)
+  if ! fw=$(sentry_find_optional_bin "${SENTRY_TEST_FWUPD:-}" /usr/bin/fwupdmgr); then
+    "$SENTRY_BIN_JQ" -cn --arg at "$at" '{ok:true, source:"firmware", available:false, checkedAt:$at, count:0, updates:[], stale:false}' > "$tmp"
+  else
+    # Update fwupd's list only if that needs no password; pkcheck without
+    # --allow-user-interaction never shows a prompt.
+    if sentry_needs_refresh "$META" "$MAX_AGE" &&
+       { [[ -n ${SENTRY_TEST_FWUPD:-} ]] || /usr/bin/pkcheck --action-id org.freedesktop.fwupd.refresh-remote --process $$ >/dev/null 2>&1; }; then
+      "$SENTRY_BIN_TIMEOUT" 60 "$fw" refresh --json </dev/null >/dev/null 2>&1
+    fi
+    stale=false; sentry_needs_refresh "$META" "$MAX_AGE" && stale=true
+    # Exit code 2 means "nothing to do".
+    raw=$("$SENTRY_BIN_TIMEOUT" 60 "$fw" get-updates --json </dev/null 2>/dev/null); rc=$?
+    (( rc == 0 || rc == 2 )) || { "$SENTRY_BIN_RM" -f "$tmp"; die "the firmware check failed"; }
+    if ! printf '%s' "$raw" | "$SENTRY_BIN_JQ" -c --arg at "$at" --argjson stale "$stale" '
+      (if (.Devices | type) != "array" then error("bad") else .Devices end
+       | map({name: ((.Name // "device") | .[0:80]), current: ((.Version // "") | .[0:40]),
+              next: ((.Releases[0].Version // "") | .[0:40]),
+              cves: [.Releases[]?.Issues[]? | select(test("^CVE-[0-9]{4}-[0-9]+$"))][0:20]}) | .[0:20]) as $u
+      | {ok:true, source:"firmware", available:true, checkedAt:$at, count:($u|length), updates:$u, stale:$stale}' > "$tmp" 2>/dev/null; then
+      "$SENTRY_BIN_RM" -f "$tmp"; die "the firmware check gave an unreadable answer"
+    fi
+  fi
+  "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
+fi
+sentry_safe_regular_file "$CACHE_FILE" || die "cache file is not safe to read"
+"$SENTRY_BIN_CAT" "$CACHE_FILE"

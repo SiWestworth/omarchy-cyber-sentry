@@ -1,0 +1,354 @@
+#!/bin/bash
+
+# Known vulnerabilities in the code BUILT INTO Go and Rust programs.
+#
+# A Go or Rust program carries its libraries inside the one file, so a fixed
+# library does nothing for it until the program itself is rebuilt. Arch
+# rebuilds its own packages, but nobody does that for programs you put in
+# ~/.local/bin, ~/go/bin, ~/.cargo/bin, /usr/local, /opt, mise, or for
+# AUR / foreign packages (often prebuilt "-bin" releases). Those are what this
+# reads; official Arch packages are left to the Arch tracker.
+#
+# What each program contains is read from the file itself, without running it:
+#   Go     the build information every Go program carries (.go.buildinfo):
+#          the Go version (the "stdlib" package) and every module, as
+#          `go version -m` prints it. No Go toolchain needed.
+#   Rust   the dependency list cargo-auditable embeds (.dep-v0), else the
+#          crate names and versions left in the program's panic messages
+#          (index.crates.io-…/<crate>-<version>/), which finds most but not
+#          every crate.
+# Results are cached per file (path, size, modification time).
+#
+# The library names and versions (never file names or paths) are then checked
+# against OSV.dev in one batch, the same service osv-fetch uses. Private Go
+# modules are left out first (unless SENTRY_SKIP_PRIVATE=0), so their names
+# never leave the machine; OSV.dev has no advisories for them anyway:
+#   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment
+#     or ~/.config/go/env (what `go env -w` writes), with Go's own matching
+#   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
+#   - paths that cannot be public: no dot in the first part ("mytool/cmd"),
+#     an IP address, or a private-network name (.local, .lan, .internal,
+#     .corp, .home, .intranet, .private, .localdomain)
+# Rust needs no filter: only crates.io crates are ever read. Findings are
+# grouped per program: the fix is always "update or rebuild that program".
+#
+# Usage: binaudit-fetch [--force]
+# Prints {"ok":true,"source":"binaries","checkedAt":...,"programs":N,
+#         "libraries":N,"skippedPrivate":N,"count":N,"failed":N,"stale":bool,
+#         "findings":[{program, paths[], language, toolchain, severity,
+#           vulnCount, libraries[{name,version,ids[],fixed}], cves[],
+#           ids[], summary, malicious}]}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+readonly BATCH_URL="${SENTRY_TEST_OSV_BATCH_URL:-https://api.osv.dev/v1/querybatch}"
+readonly VULN_URL="${SENTRY_TEST_OSV_VULN_URL:-https://api.osv.dev/v1/vulns}"
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly CACHE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-cyber-sentry"
+readonly RESULT="$CACHE_DIR/binaudit.json"
+readonly DETAILS="$CACHE_DIR/osv-vulns"
+readonly TTL="${SENTRY_BINAUDIT_TTL:-21600}"     # 6 hours
+readonly DETAIL_TTL=604800                       # vulnerability records: a week
+readonly MAX_FILE=$((400 * 1024 * 1024))
+readonly MAX_DETAILS=400
+readonly H="${SENTRY_TEST_HOME:-$HOME}"
+readonly DB="${SENTRY_TEST_PACMAN_DB:-/var/lib/pacman/local}"
+readonly STATE_DIR="${SENTRY_TEST_STATE_DIR:-${XDG_STATE_HOME:-$H/.local/state}/omarchy/settings}"
+readonly FILE_CACHE="$STATE_DIR/cyber-sentry-binaries.tsv"
+readonly BIN_AWK=/usr/bin/awk BIN_READELF=/usr/bin/readelf BIN_STRINGS=/usr/bin/strings
+readonly BIN_FIND=/usr/bin/find BIN_GZIP=/usr/bin/gzip BIN_XARGS=/usr/bin/xargs BIN_TAIL=/usr/bin/tail BIN_OD=/usr/bin/od
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+die() { "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"binaries", error:$m}'; exit 0; }
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+[[ -x $BIN_READELF && -x $BIN_STRINGS ]] || die "readelf and strings (binutils) are needed"
+force=false; [[ ${1:-} == --force ]] && force=true
+
+# --- which Go modules count as private -----------------------------------------------
+skip_private=true; [[ ${SENTRY_SKIP_PRIVATE:-1} == 0 ]] && skip_private=false
+go_env_file="${SENTRY_TEST_GO_ENV:-${XDG_CONFIG_HOME:-$H/.config}/go/env}"
+patterns="${SENTRY_PRIVATE_PATTERNS:-},${GOPRIVATE:-},${GONOSUMDB:-},${GONOPROXY:-}"
+if [[ -f $go_env_file && ! -L $go_env_file ]]; then
+  while IFS='=' read -r k v; do
+    [[ $k =~ ^(GOPRIVATE|GONOSUMDB|GONOPROXY)$ ]] && patterns+=",${v//\"/}"
+  done <"$go_env_file"
+fi
+# One fingerprint of the filter, so a changed setting is never served from cache.
+filter=$($skip_private && printf 'skip:%s' "$patterns" || printf 'all')
+
+if ! $force && ! sentry_needs_refresh "$RESULT" "$TTL" && sentry_safe_regular_file "$RESULT" &&
+   "$SENTRY_BIN_JQ" -e --arg f "$filter" '.ok == true and (.failed // 0) == 0 and .filter == $f' "$RESULT" >/dev/null 2>&1; then
+  "$SENTRY_BIN_JQ" -c '. + {stale: false}' "$RESULT"; exit 0
+fi
+
+# --- 1. Which files ------------------------------------------------------------------
+# Executables over 200 KB in the user-managed places, plus every file of a
+# foreign (AUR / manually installed) package. Symlinks are not followed.
+candidates() {
+  local dirs=() d
+  if [[ -n ${SENTRY_TEST_BIN_DIRS:-} ]]; then
+    IFS=: read -r -a dirs <<<"$SENTRY_TEST_BIN_DIRS"
+  else
+    dirs=("$H/go/bin" "$H/.cargo/bin" "$H/.local/bin" "$H/.local/share/mise/installs" /usr/local/bin /usr/local/sbin /opt)
+  fi
+  for d in "${dirs[@]}"; do
+    [[ -d $d && ! -L $d ]] && "$BIN_FIND" "$d" -maxdepth 6 -type f -perm /111 -size +200k 2>/dev/null
+  done
+  [[ -n ${SENTRY_TEST_BIN_DIRS:-} ]] && return 0
+  local foreign; mapfile -t foreign < <("$SENTRY_BIN_PACMAN" -Qmq 2>/dev/null)
+  (( ${#foreign[@]} > 0 )) || return 0     # (-Ql with no names would list every package)
+  "$SENTRY_BIN_PACMAN" -Qlq -- "${foreign[@]}" 2>/dev/null |
+    "$SENTRY_BIN_GREP" -v '/$' |
+    "$BIN_XARGS" -r -d '\n' sh -c 'exec /usr/bin/find "$@" -maxdepth 0 -type f -perm /111 -size +200k 2>/dev/null' sh
+}
+
+# --- 2. What is built into each ----------------------------------------------------------
+# Prints the bytes of one ELF section (found by offset, so sections that are not
+# loaded into memory, like .dep-v0, work too).
+section() { # file name
+  local off size
+  read -r off size < <("$BIN_READELF" -S -W "$1" 2>/dev/null | "$BIN_AWK" -v s="$2" '
+    { for (i = 1; i <= NF; i++) if ($i == s) { for (j = i; j <= NF; j++) if ($j ~ /^[A-Z]+BITS$/) { print $(j + 2), $(j + 3); exit } } }')
+  [[ -n $off && -n $size ]] || return 1
+  "$BIN_TAIL" -c +$((16#$off + 1)) "$1" 2>/dev/null | "$SENTRY_BIN_HEAD" -c $((16#$size))
+}
+
+# One JSON line: {lang, toolchain, libs:[[ecosystem,name,version]…]} or {lang:"none"}.
+inspect() { # file
+  local f=$1 sects
+  sects=$("$BIN_READELF" -S -W "$f" 2>/dev/null) || { echo '{"lang":"none"}'; return; }
+  if [[ $sects == *.go.buildinfo* ]]; then
+    section "$f" .go.buildinfo | "$BIN_STRINGS" -w -n 3 | "$BIN_AWK" '
+      BEGIN { OFS = "\t" }
+      !go && match($0, /go1\.[0-9]+(\.[0-9]+)?/) { go = substr($0, RSTART + 2, RLENGTH - 2) }
+      ($1 == "dep" || $1 == "mod") && NF >= 3 { n++; name[n] = $2; ver[n] = $3 }
+      $1 == "=>" && NF >= 3 && n { name[n] = $2; ver[n] = $3 }
+      END {
+        if (go != "") print "Go", "stdlib", go
+        for (i = 1; i <= n; i++) if (ver[i] != "(devel)") print "Go", name[i], ver[i]
+        print "#toolchain", "Go " go
+      }' | "$SENTRY_BIN_JQ" -Rsc '
+        split("\n") | map(select(length > 0) | split("\t")) as $l
+        | {lang: "Go", toolchain: ([$l[] | select(.[0] == "#toolchain")][0][1] // "Go"),
+           libs: [$l[] | select(.[0] == "Go")]}'
+  elif [[ $sects == *.dep-v0* ]]; then
+    { printf '\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03'; section "$f" .dep-v0 | "$BIN_TAIL" -c +3; } |
+      "$BIN_GZIP" -dc 2>/dev/null | "$SENTRY_BIN_JQ" -c '
+        {lang: "Rust", toolchain: "Rust (full dependency list)",
+         libs: [.packages[]? | select(.source == "crates.io") | ["crates.io", .name, .version]]}' 2>/dev/null ||
+      echo '{"lang":"none"}'
+  else
+    local crates
+    crates=$(LC_ALL=C "$BIN_STRINGS" -n 24 "$f" 2>/dev/null |
+      "$SENTRY_BIN_GREP" -oE 'index\.crates\.io-[0-9a-f]+/[A-Za-z0-9_-]+-[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*/' |
+      "$SENTRY_BIN_SORT" -u)
+    if [[ -n $crates ]]; then
+      printf '%s\n' "$crates" | "$SENTRY_BIN_JQ" -Rsc '
+        [split("\n")[] | select(length > 0) | split("/")[1]
+         | capture("^(?<n>.+)-(?<v>[0-9]+\\.[0-9]+\\.[0-9]+.*)$") | ["crates.io", .n, .v]] as $l
+        | {lang: "Rust", toolchain: "Rust (crates found in the program text)", libs: $l}'
+    else
+      echo '{"lang":"none"}'
+    fi
+  fi
+}
+
+"$SENTRY_BIN_MKDIR" -p "$STATE_DIR" 2>/dev/null
+declare -A cached=()
+if [[ -f $FILE_CACHE && ! -L $FILE_CACHE ]] && sentry_owned_by_us "$FILE_CACHE"; then
+  while IFS=$'\t' read -r p key info; do [[ -n $p ]] && cached["$p"]="$key"$'\t'"$info"; done <"$FILE_CACHE"
+fi
+new_cache=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+trap '"$SENTRY_BIN_RM" -f "$new_cache"' EXIT
+
+programs=""   # one JSON line per Go/Rust program: {path, lang, toolchain, libs}
+while IFS= read -r f; do
+  [[ -n $f && -f $f && ! -L $f && $f != *$'\t'* ]] || continue
+  key=$("$SENTRY_BIN_STAT" -c '%s:%Y' "$f" 2>/dev/null) || continue
+  (( ${key%%:*} <= MAX_FILE )) || continue
+  info=""
+  if [[ -n ${cached[$f]:-} && ${cached[$f]%%$'\t'*} == "$key" ]]; then
+    info=${cached[$f]#*$'\t'}
+  else
+    [[ $("$SENTRY_BIN_HEAD" -c 4 "$f" 2>/dev/null | "$BIN_OD" -An -c | "$SENTRY_BIN_TR" -d ' ') == 177ELF ]] &&
+      info=$(inspect "$f")
+    [[ -n $info ]] || info='{"lang":"none"}'
+  fi
+  printf '%s\t%s\t%s\n' "$f" "$key" "$info" >>"$new_cache"
+  [[ $info == '{"lang":"none"}' ]] && continue
+  programs+=$("$SENTRY_BIN_JQ" -c --arg p "$f" '. + {path: $p} | select(.libs | length > 0)' <<<"$info" 2>/dev/null)$'\n'
+done < <(candidates | "$SENTRY_BIN_SORT" -u)
+"$SENTRY_BIN_CHMOD" 0600 "$new_cache" && "$SENTRY_BIN_MV" -f "$new_cache" "$FILE_CACHE"
+trap - EXIT
+
+programs=$(printf '%s' "$programs" | "$SENTRY_BIN_JQ" -sc '.')
+nprog=$("$SENTRY_BIN_JQ" 'length' <<<"$programs")
+at=$("$SENTRY_BIN_DATE" -u +%FT%TZ)
+if (( nprog == 0 )); then
+  "$SENTRY_BIN_JQ" -cn --arg at "$at" --arg filter "$filter" '{ok:true, source:"binaries", checkedAt:$at, programs:0, libraries:0, skippedPrivate:0, filter:$filter, count:0, failed:0, findings:[]}' >"$RESULT.tmp" &&
+    "$SENTRY_BIN_MV" -f "$RESULT.tmp" "$RESULT"
+  "$SENTRY_BIN_JQ" -c '. + {stale: false}' "$RESULT"; exit 0
+fi
+
+# --- 3. Which libraries have known vulnerabilities (OSV.dev, batched) ------------------------
+all_libs=$("$SENTRY_BIN_JQ" -c '[.[].libs[]] | unique' <<<"$programs")
+if $skip_private; then
+  # Go's own rule (golang.org/x/mod/module.MatchPrefixPatterns): a glob
+  # matches when it matches the module path's first N parts, N being the
+  # number of parts in the glob.
+  libs=$("$SENTRY_BIN_JQ" -c --arg pats "$patterns" '
+    ($pats | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(length > 0))) as $globs
+    | def globre: split("/") | map(gsub("(?<c>[.+^$|(){}\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*"; "[^/]*") | gsub("\\?"; "[^/]")) | "^" + join("/") + "$";
+      def private:
+        .[1] as $m | ($m | split("/")[0]) as $host
+        | ($host | contains(".") | not)
+          or ($host | test("^[0-9.]+(:[0-9]+)?$"))
+          or ($host | test("\\.(local|lan|internal|corp|home|intranet|private|localdomain)(:[0-9]+)?$"))
+          or any($globs[]; . as $g | ($m | split("/") | .[0:($g | split("/") | length)] | join("/")) | test($g | globre));
+    [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (private | not))]' <<<"$all_libs") || die "could not apply the private-module filter"
+else
+  libs=$all_libs
+fi
+skipped=$(( $("$SENTRY_BIN_JQ" 'length' <<<"$all_libs") - $("$SENTRY_BIN_JQ" 'length' <<<"$libs") ))
+nlibs=$("$SENTRY_BIN_JQ" 'length' <<<"$libs")
+hits='{}' failed=0
+for (( start = 0; start < nlibs; start += 1000 )); do
+  # (Go versions are sent without the leading "v", as OSV lists them.)
+  body=$("$SENTRY_BIN_JQ" -c --argjson s "$start" '{queries: [.[$s:$s + 1000][]
+    | {package: {ecosystem: .[0], name: .[1]}, version: (if .[0] == "Go" then (.[2] | ltrimstr("v")) else .[2] end)}]}' <<<"$libs" 2>/dev/null)
+  if [[ -n ${SENTRY_TEST_OSV_RESPONDER:-} ]]; then   # test seam: a script answers instead of OSV.dev
+    resp=$(printf '%s' "$body" | "$SENTRY_TEST_OSV_RESPONDER" 2>/dev/null)
+  else
+    resp=$(printf '%s' "$body" | "$SENTRY_BIN_CURL" -fsSL --max-time 60 --max-filesize 16777216 "${SENTRY_CURL_HTTPS_ONLY[@]}" \
+      -A "$UA" -H "Content-Type: application/json" --data-binary @- "$BATCH_URL" 2>/dev/null)
+  fi
+  if ! "$SENTRY_BIN_JQ" -e '.results | type == "array"' >/dev/null 2>&1 <<<"$resp"; then
+    failed=$((failed + 1)); continue
+  fi
+  hits=$("$SENTRY_BIN_JQ" -c --argjson s "$start" --argjson libs "$libs" --argjson h "$hits" '
+    reduce (.results | to_entries[]) as $r ($h;
+      ([$r.value.vulns[]?.id | strings]) as $ids
+      | if ($ids | length) > 0 then .[$libs[$s + $r.key] | join("\u001f")] = $ids else . end)' <<<"$resp")
+done
+if (( failed > 0 )) && [[ $hits == '{}' ]]; then
+  sentry_stale_cache_usable "$RESULT" && { "$SENTRY_BIN_JQ" -c '. + {stale: true}' "$RESULT"; exit 0; }
+  die "OSV.dev is unreachable"
+fi
+
+# --- 4. Details of each vulnerability (cached for a week) ------------------------------------
+"$SENTRY_BIN_MKDIR" -p -m 700 "$DETAILS" 2>/dev/null
+sentry_owned_by_us "$DETAILS" || die "vulnerability cache is not safe to use"
+export VULN_URL UA DETAILS
+fetch_ids() { # ids on stdin
+  if [[ -n ${SENTRY_TEST_OSV_DETAILS_DIR:-} ]]; then   # test seam: records from a folder
+    while IFS= read -r id; do
+      [[ $id =~ ^[A-Za-z0-9._:-]+$ && -s $SENTRY_TEST_OSV_DETAILS_DIR/$id.json ]] && "$SENTRY_BIN_CAT" "$SENTRY_TEST_OSV_DETAILS_DIR/$id.json" >"$DETAILS/$id.json"
+    done
+    return 0
+  fi
+  "$SENTRY_BIN_GREP" -E '^[A-Za-z0-9._:-]+$' | while IFS= read -r id; do
+    f="$DETAILS/$id.json"
+    if [[ ! -s $f ]] || sentry_needs_refresh "$f" "$DETAIL_TTL"; then printf '%s\n' "$id"; fi
+  done | "$SENTRY_BIN_HEAD" -n "$MAX_DETAILS" |
+    "$BIN_XARGS" -r -P 8 -I{} sh -c '
+      t=$(/usr/bin/mktemp "$DETAILS/.tmp.XXXXXXXX") || exit 0
+      if /usr/bin/curl -fsSL --max-time 20 --max-filesize 4194304 --proto =https --proto-redir =https -A "$UA" "$VULN_URL/$1" -o "$t" 2>/dev/null &&
+         /usr/bin/jq -e ".id" "$t" >/dev/null 2>&1; then /usr/bin/mv -f "$t" "$DETAILS/$1.json"; else /usr/bin/rm -f "$t"; fi' sh {}
+}
+"$SENTRY_BIN_JQ" -r '[.[][]] | unique[]' <<<"$hits" | fetch_ids
+# Go's own advisories carry no severity. Their GitHub twin (GHSA-…) often has
+# one, and the CVE record (as OSV mirrors it) usually has a CVSS vector.
+for id in $("$SENTRY_BIN_JQ" -r '[.[][]] | unique[]' <<<"$hits"); do
+  f="$DETAILS/$id.json"; [[ -s $f ]] || continue
+  "$SENTRY_BIN_JQ" -r 'select((.database_specific.severity // "") == "" and ([.severity[]? | select(.type == "CVSS_V3")] | length) == 0)
+    | ([.aliases[]? | select(startswith("GHSA-"))] + [.aliases[]? | select(startswith("CVE-"))][0:1])[]' "$f" 2>/dev/null
+done | "$SENTRY_BIN_SORT" -u | fetch_ids
+
+details=$(for id in $("$SENTRY_BIN_JQ" -r '[.[][]] | unique[]' <<<"$hits"); do
+  f="$DETAILS/$id.json"; [[ -s $f ]] || continue
+  "$SENTRY_BIN_JQ" -c --slurpfile all <(for a in $("$SENTRY_BIN_JQ" -r '.aliases[]? | select(startswith("GHSA-") or startswith("CVE-"))' "$f" 2>/dev/null); do
+      [[ $a =~ ^[A-Za-z0-9._:-]+$ && -s $DETAILS/$a.json ]] && "$SENTRY_BIN_CAT" "$DETAILS/$a.json"; done) '
+    # CVSS 3.x base score from its vector (FIRST.org specification, section 7).
+    def cvss3:
+      (split("/") | map(split(":") | {(.[0]): .[1]}) | add) as $m
+      | ($m.S == "C") as $c
+      | {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[$m.AV] as $av
+      | {"L": 0.77, "H": 0.44}[$m.AC] as $ac
+      | (if $m.PR == "N" then 0.85 elif $m.PR == "L" then (if $c then 0.68 else 0.62 end) elif $m.PR == "H" then (if $c then 0.5 else 0.27 end) else null end) as $pr
+      | {"N": 0.85, "R": 0.62}[$m.UI] as $ui
+      | [$m.C, $m.I, $m.A] | map({"H": 0.56, "L": 0.22, "N": 0}[.]) as $cia
+      | if ([$av, $ac, $pr, $ui] + $cia | any(. == null)) then null else
+          (1 - (1 - $cia[0]) * (1 - $cia[1]) * (1 - $cia[2])) as $iss
+          | (if $c then 7.52 * ($iss - 0.029) - 3.25 * pow($iss - 0.02; 15) else 6.42 * $iss end) as $imp
+          | (8.22 * $av * $ac * $pr * $ui) as $exp
+          | if $imp <= 0 then 0 else ([(if $c then 1.08 * ($imp + $exp) else $imp + $exp end), 10] | min) end
+          | ((. * 100000 | round) as $i | if $i % 10000 == 0 then $i / 100000 else (($i / 10000 | floor) + 1) / 10 end)
+        end;
+    def band: if . == null then "" elif . >= 9 then "CRITICAL" elif . >= 7 then "HIGH" elif . >= 4 then "MEDIUM" elif . > 0 then "LOW" else "" end;
+    def sev: ((.database_specific.severity // "") | ascii_upcase | if . == "MODERATE" then "MEDIUM" else . end) as $s
+      | if $s != "" then $s else ([.severity[]? | select(.type == "CVSS_V3") | .score | cvss3 | band | select(. != "")][0] // "") end;
+    {id, summary: ((.summary // .details // "") | .[0:300]),
+     aliases: [.aliases[]? | select(startswith("CVE-"))],
+     twins: [.aliases[]? | strings],
+     # RustSec notices that a crate is unmaintained are advice, not a vulnerability.
+     notice: ([.affected[]?.database_specific.informational? | strings] | any(. == "unmaintained")),
+     malicious: ((.id | startswith("MAL-")) or (((.database_specific.cwe_ids // []) | index("CWE-506")) != null)),
+     severity: ((sev | select(. != "")) // ([$all[] | sev | select(. != "")][0]) // "UNKNOWN"),
+     fixed: [.affected[]? | {k: ((.package.ecosystem // "") + "\u001f" + (.package.name // "")),
+             f: [.ranges[]?.events[]? | .fixed? | strings]}]}' "$f" 2>/dev/null
+done | "$SENTRY_BIN_JQ" -sc 'map({(.id): .}) | add // {}')
+
+# --- 5. Group per program -------------------------------------------------------------------
+"$SENTRY_BIN_JQ" -cn --argjson progs "$programs" --argjson hits "$hits" --argjson det "$details" \
+  --argjson nlibs "$nlibs" --argjson failed "$failed" --arg at "$at" --arg home "$H" \
+  --argjson skipped "$skipped" --arg filter "$filter" '
+  def rank: {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}[.] // 0;
+  # Numeric-aware version compare, good enough for semver and Go versions.
+  def vkey: ltrimstr("v") | split("-")[0] | split(".") | map(tonumber? // 0);
+  [ $progs[]
+    | . as $p
+    | [ $p.libs[] | . as $l | ($l | join("\u001f")) as $k
+        | select($hits[$k])
+        | ([$hits[$k][] | select(($det[.].notice // false) | not)]) as $libIds
+        | select($libIds | length > 0)
+        | {name: $l[1], version: $l[2], ids: $libIds,
+           # For each advisory the lowest fixed version above this one, then the
+           # highest of those: the version that fixes all of them.
+           fixed: ([$libIds[] | ($det[.] // empty)
+                    | [.fixed[] | select(.k == ($l[0] + "\u001f" + $l[1])) | .f[] | select(vkey > ($l[2] | vkey))]
+                    | sort_by(vkey) | first // empty] | sort_by(vkey) | last // "")} ] as $vl
+    | select($vl | length > 0)
+    # One advisory often has two ids (GO-… and GHSA-…, RUSTSEC-… and GHSA-…):
+    # count it once. Unmaintained-crate notices are dropped.
+    | ([$vl[].ids[]] | unique) as $all
+    | ([$all[] | $det[.].twins[]?]) as $twins
+    | ([$all[] | select(($det[.].notice // false) | not)
+        | . as $x
+        | select((startswith("GHSA-") and (($twins | index([$x])) or any(($det[$x].twins // [])[]; . as $t | $all | index([$t])))) | not)]) as $ids
+    | select($ids | length > 0)
+    # A twin that was dropped above can still lend its severity (GHSA-… names
+    # GO-… as its alias even when GO-… does not name it back).
+    | ([$ids[] | . as $i | ($det[$i] // {id: $i, severity: "UNKNOWN", aliases: [], summary: ""})
+        | if .severity == "UNKNOWN" then
+            .severity = ([$all[] | $det[.] // empty | select((.twins // []) | index([$i])) | .severity | select(. != "UNKNOWN")][0] // "UNKNOWN")
+          else . end]) as $vs
+    | ($vs | sort_by(-(.severity | rank))) as $sorted
+    | {path: $p.path, language: $p.lang, toolchain: $p.toolchain,
+       key: ($ids | join(",")), libraries: $vl,
+       severity: (($sorted[0].severity // "UNKNOWN") | if rank == 0 then "UNKNOWN" else . end),
+       malicious: ([$vs[].malicious] | any),
+       vulnCount: ($ids | length), ids: $ids,
+       # Worst first, so the panel KEV and EPSS lookups start from the one that matters most.
+       cves: ([$sorted[].aliases[]] | reduce .[] as $c ([]; if any(.[]; . == $c) then . else . + [$c] end)),
+       summary: ([$sorted[] | .summary | select(length > 0)][0] // "")} ]
+  # Programs with the same findings (e.g. a suite of tools from one release) become one row.
+  | group_by(.key)
+  | map(. as $g | $g[0] + {paths: [$g[].path | sub("^" + $home; "~")], program: ([$g[].path | split("/") | last] | unique | join(", "))} | del(.path, .key))
+  | sort_by(-(.severity | rank), -.vulnCount)
+  | {ok: true, source: "binaries", checkedAt: $at, programs: ($progs | length), libraries: $nlibs,
+     skippedPrivate: $skipped, filter: $filter, count: length, failed: $failed, findings: .}' >"$RESULT.tmp" 2>/dev/null || { "$SENTRY_BIN_RM" -f "$RESULT.tmp"; die "could not assemble the results"; }
+"$SENTRY_BIN_CHMOD" 0600 "$RESULT.tmp"; "$SENTRY_BIN_MV" -f "$RESULT.tmp" "$RESULT"
+"$SENTRY_BIN_JQ" -c '. + {stale: false}' "$RESULT"

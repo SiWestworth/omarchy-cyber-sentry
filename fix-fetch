@@ -1,0 +1,173 @@
+#!/bin/bash
+
+# Works out which CVEs are already patched by the versions installed here.
+#
+# Usage: fix-fetch CVE-YYYY-NNNN:package[:last-affected-version] ...
+#
+# A CVE counts as patched only when a source names a fixed version and the
+# installed version is at or past the newest one it names. No data, or data
+# that contradicts Arch's last affected version, means "not proven".
+#
+# Sources, in order: cve.org, Debian via OSV.dev, NVD. Raw answers are cached
+# for 7 days; the version comparison runs fresh every time, so an upgrade
+# counts at once.
+#
+# Prints {"ok":true,"fixed":{"CVE|package":{"version":...,"source":...}},...}
+# or {"ok":false,"error":"..."} — exiting 0 either way.
+
+set -uo pipefail
+
+readonly UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"
+readonly CACHE_DIR="${SENTRY_FIX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-cyber-sentry}"
+readonly TTL=604800
+readonly MAX_BYTES=8388608
+# NVD allows 5 requests per 30 seconds, shared with nvd-fetch.
+readonly MAX_NVD=6
+
+source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
+
+die() {
+  "$SENTRY_BIN_JQ" -cn --arg m "$1" '{ok:false, source:"fix", error:$m}'
+  exit 0
+}
+
+sentry_prepare_cache_dir "$CACHE_DIR" || die "cache directory is not safe to use"
+
+# Puts one cached JSON answer in $REPLY. A 404 is saved as null ("no
+# record"); any other failure is not saved, so it is retried next time.
+lookup() {
+  local file="$CACHE_DIR/$1" url=$2 tmp code
+  REPLY=null
+  if sentry_safe_regular_file "$file" && ! sentry_needs_refresh "$file" "$TTL"; then
+    REPLY=$(<"$file"); return 0
+  fi
+  if [[ $1 == nvd-* ]]; then
+    (( nvd_used >= MAX_NVD )) && return 1
+    nvd_used=$((nvd_used + 1)); "$SENTRY_BIN_SLEEP" 7
+  fi
+  tmp=$(sentry_mktemp "$CACHE_DIR") || return 1
+  code=$("$SENTRY_BIN_CURL" -sSL --max-time 15 --max-filesize "$MAX_BYTES" \
+    "${SENTRY_CURL_HTTPS_ONLY[@]}" -A "$UA" -w '%{http_code}' -o "$tmp" "$url" 2>/dev/null)
+  [[ $code == 404 ]] && echo null > "$tmp"
+  if [[ $code == 200 || $code == 404 ]] && "$SENTRY_BIN_JQ" -e 'type=="object" or .==null' "$tmp" >/dev/null 2>&1; then
+    "$SENTRY_BIN_MV" -f "$tmp" "$file"; REPLY=$(<"$file"); return 0
+  fi
+  "$SENTRY_BIN_RM" -f "$tmp"; return 1
+}
+
+# Upstream part of a version: no epoch, package release or distro suffix.
+upstream() {
+  local v=${1#*:}
+  v=${v%-*}; v=${v%%+*}
+  printf '%s' "$v"
+}
+
+newest() {
+  local best="" v
+  while IFS= read -r v; do
+    [[ $v =~ ^[0-9][0-9A-Za-z.]*$ ]] || continue
+    if [[ -z $best ]] || (( $("$SENTRY_BIN_VERCMP" "$v" "$best") > 0 )); then best=$v; fi
+  done
+  printf '%s' "$best"
+}
+
+# True when fixed version $1 doesn't contradict Arch's last affected version
+# ($last) and the installed version ($have) is at or past it.
+proves() {
+  [[ -n $1 ]] || return 1
+  if [[ -n $last ]]; then
+    local c; c=$("$SENTRY_BIN_VERCMP" "$1" "$last")
+    if [[ ${2:-} == strict ]]; then (( c > 0 )) || return 1; else (( c >= 0 )) || return 1; fi
+  fi
+  (( $("$SENTRY_BIN_VERCMP" "$have" "$1") >= 0 ))
+}
+
+declare -A installed
+while read -r n v; do [[ -n $n ]] && installed[$n]=$v; done < <("$SENTRY_BIN_PACMAN" -Q 2>/dev/null)
+(( ${#installed[@]} > 0 )) || die "pacman -Q returned no packages"
+
+nvd_used=0 unchecked=0 out=""
+for arg in "$@"; do
+  [[ $arg =~ ^(CVE-[0-9]{4}-[0-9]{4,})[:]([a-z0-9@._+-]+)([:]([A-Za-z0-9][A-Za-z0-9:._+~-]*))?$ ]] || continue
+  cve=${BASH_REMATCH[1]} pkg=${BASH_REMATCH[2]} lastraw=${BASH_REMATCH[4]:-}
+  [[ -n ${installed[$pkg]:-} ]] || continue
+  have=$(upstream "${installed[$pkg]}")
+  # A new kernel only protects you once you are running it.
+  [[ $pkg =~ ^linux(-lts|-zen|-hardened)?$ ]] && { read -r have < "${SENTRY_TEST_OSRELEASE:-/proc/sys/kernel/osrelease}"; have=${have%%-*}; }
+  last=""; [[ -n $lastraw ]] && last=$(upstream "$lastraw")
+  # Arch appends .archN to kernel versions, e.g. 5.15.8.arch1.
+  last=${last%%.arch*}; have=${have%%.arch*}
+  base=${pkg#lib32-}
+  fixed="" src="" miss=0
+
+  if lookup "cve-$cve.json" "https://cveawg.mitre.org/api/cve/$cve"; then
+    # Only entries that name this package count, and every affected range in
+    # them must end at a stated fixed version. Anything open-ended, inclusive
+    # or unreadable means "not proven". Red Hat's numbers don't apply here.
+    # The kernel entry naming a mainline release is used; git ids are not.
+    f=$("$SENTRY_BIN_JQ" -r --arg base "$base" '
+      def norm: if type == "string" then ascii_downcase | gsub("[^a-z0-9]"; "") else "" end;
+      def tail: if type == "string" then rtrimstr("/") | split("/") | (last // "") | rtrimstr(".git") | norm else "" end;
+      ($base | norm) as $b
+      | [.containers.cna.affected[]? | select((.vendor // "") != "Red Hat")
+         | (if (.product | norm) != "" then [.product | norm]
+            else [(.packageName | norm), (.repo | tail), (.collectionURL | tail)] end) as $names
+         | select(any($names[]; . != "" and (. == $b or . == ($b | sub("[0-9]+$"; ""))
+             or . == "linux" + $b
+             or ($b == "chromium" and . == "chrome")
+             or (($b | startswith("linux")) and . == "linux"))))
+         | any(.versions[]?; .versionType == "original_commit_for_fix") as $mainline
+         | if .defaultStatus == "affected" and ($mainline | not) then "open"
+           elif ((.versions // []) | length) == 0 then "open" else
+             .versions[]
+             | if .status == "unaffected" then
+                 (if .versionType == "original_commit_for_fix" then .version else empty end)
+               elif .versionType == "git" then empty
+               elif .status == "affected" and (.lessThan | type) == "string" then .lessThan
+               elif .status == "affected" and $mainline then empty
+               else "open" end
+           end] | .[]' <<<"$REPLY" 2>/dev/null) || f=open
+    ok=1
+    while IFS= read -r v; do [[ -z $v || $v =~ ^[0-9][0-9A-Za-z.]*$ ]] || ok=0; done <<<"$f"
+    if [[ -n $f ]] && (( ok )); then
+      f=$(newest <<<"$f")
+      proves "$f" && { fixed=$f; src="cve.org"; }
+    fi
+  else miss=1; fi
+
+  # Debian often fixes an older version itself, so it only counts when the
+  # fix arrived in a release newer than Arch's last affected one.
+  if [[ -z $fixed && -n $last ]]; then
+    if lookup "deb-$cve.json" "https://api.osv.dev/v1/vulns/DEBIAN-$cve"; then
+      f=$("$SENTRY_BIN_JQ" -r --arg b "$base" '
+        [.affected[]? | select(.package.name == $b or .package.name == ($b | sub("^lib"; "")) )
+         | {e: .package.ecosystem, f: [.ranges[]?.events[]?.fixed // empty]}]
+        | sort_by(.e | (split(":")[1] // "0" | tonumber? // 0)) | last
+        | .f[]? | select(test("really|^0$") | not)' <<<"$REPLY" 2>/dev/null)
+      f=$(while IFS= read -r v; do [[ -n $v ]] && { upstream "$v"; echo; }; done <<<"$f" | newest)
+      proves "$f" strict && { fixed=$f; src="Debian"; }
+    else miss=1; fi
+  fi
+
+  if [[ -z $fixed && -n $last ]]; then
+    if lookup "nvd-$cve.json" "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=$cve"; then
+      # Every entry for this product must give a first fixed version.
+      f=$("$SENTRY_BIN_JQ" -r --arg b "$base" '
+        (if ($b | test("^linux(-|$)")) then "linux_kernel" else $b end) as $p
+        | [.vulnerabilities[]?.cve.configurations[]?.nodes[]?.cpeMatch[]?
+           | select(.vulnerable and ((.criteria | split(":")[4]) == $p))]
+        | if length > 0 and all(.versionEndExcluding != null) then .[].versionEndExcluding else empty end' <<<"$REPLY" 2>/dev/null)
+      f=$(newest <<<"$f")
+      proves "$f" && { fixed=$f; src="NVD"; }
+    else miss=1; fi
+  fi
+
+  if [[ -n $fixed ]]; then out+="$cve|$pkg"$'\t'"$fixed"$'\t'"$src"$'\n'
+  elif (( miss )); then unchecked=$((unchecked + 1)); fi
+done
+
+printf '%s' "$out" | "$SENTRY_BIN_JQ" -R -s -c --argjson unchecked "$unchecked" \
+  --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  {ok:true, source:"fix", checkedAt:$checked, unchecked:$unchecked,
+   fixed: (split("\n") | map(select(length > 0) | split("\t")
+     | {key: .[0], value: {version: .[1], source: .[2]}}) | from_entries)}'

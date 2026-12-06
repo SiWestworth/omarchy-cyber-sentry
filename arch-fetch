@@ -40,6 +40,7 @@ needs_refresh() {
   (( age >= TTL ))
 }
 
+stale=false
 if [[ ${1:-} == --force ]] || needs_refresh; then
   tmp=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
   if "$SENTRY_BIN_CURL" -fsSL --max-time 25 --max-filesize "$MAX_BYTES" \
@@ -49,6 +50,8 @@ if [[ ${1:-} == --force ]] || needs_refresh; then
     "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
   else
     "$SENTRY_BIN_RM" -f "$tmp"
+    sentry_stale_cache_usable "$CACHE_FILE" || die "Arch Security Tracker is unreachable"
+    stale=true
   fi
 fi
 
@@ -57,6 +60,44 @@ sentry_safe_regular_file "$CACHE_FILE" || die "cache file is not safe to read"
 "$SENTRY_BIN_JQ" -e 'type=="array"' "$CACHE_FILE" >/dev/null 2>&1 ||
   die "Arch Security Tracker returned unparseable data"
 
+# Anything malformed is skipped and counted, so one bad entry can't hide the
+# rest, and the result is marked partial instead of looking complete.
+pairs=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+pkglist=$(sentry_mktemp "$CACHE_DIR") || die "could not create a secure temp file"
+trap '"$SENTRY_BIN_RM" -f "$pairs" "$pkglist"' EXIT
+"$SENTRY_BIN_PACMAN" -Q > "$pkglist" 2>/dev/null
+
+readonly VALID='
+  def str($re): type == "string" and test($re);
+  def opt($re): . == null or str($re);
+  def bad: "[\\x00-\\x1f\\x7f-\\x9f]";
+  def plain: . == null or (type == "string" and length <= 300 and (test(bad) | not));
+  def valid: type == "object"
+    and (.name | str("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z"))
+    and (.packages | type == "array" and length <= 100 and all(.[]; str("\\A[A-Za-z0-9@_+][A-Za-z0-9@._+-]{0,127}\\z")))
+    and (.status | str("\\A(Fixed|Not affected|Unknown|Vulnerable)\\z"))
+    and (.severity | opt("\\A(Critical|High|Medium|Low|Unknown)\\z"))
+    and (.affected | opt("\\A([A-Za-z0-9][A-Za-z0-9:._+~-]{0,127})?\\z"))
+    and (.fixed | opt("\\A([A-Za-z0-9][A-Za-z0-9:._+~-]{0,127})?\\z"))
+    and (.issues | . == null or (type == "array" and length <= 1000 and all(.[]; str("\\A[A-Za-z0-9][A-Za-z0-9-]{0,40}\\z"))))
+    and (.type | plain) and (.reference | plain) and (.issue_date | plain) and (.date | plain);
+'
+skipped=$("$SENTRY_BIN_JQ" "$VALID"'[.[] | select(valid | not)] | length' "$CACHE_FILE" 2>/dev/null) ||
+  die "Arch Security Tracker data could not be checked"
+[[ $skipped =~ ^[0-9]+$ ]] || die "Arch Security Tracker data could not be checked"
+
+# Only installed packages go further, which keeps the work small however
+# large the feed is.
+"$SENTRY_BIN_JQ" -r --rawfile have "$pkglist" "$VALID"'
+  ($have | split("\n") | map(split(" ")[0] | select(. != null and . != "") | {(.): true}) | add // {}) as $h
+  | .[] | select(valid) | . as $a | .packages[] | select($h[.]) | [
+    $a.name, ., ($a.affected // ""), ($a.fixed // ""), ($a.severity // ""),
+    ($a.type // ""), (($a.issues // []) | join("|")), ($a.reference // ""),
+    ($a.issue_date // $a.date // ""), $a.status
+  ] | join("\u001f")' "$CACHE_FILE" > "$pairs" 2>/dev/null ||
+  die "Arch Security Tracker data could not be read"
+(( $("$SENTRY_BIN_WC" -l < "$pairs") <= 5000 )) || die "Arch Security Tracker data is unexpectedly large"
+
 declare -A installed
 installed_count=0
 while read -r name ver; do
@@ -64,11 +105,11 @@ while read -r name ver; do
     installed[$name]="$ver"
     ((installed_count++))
   fi
-done < <("$SENTRY_BIN_PACMAN" -Q 2>/dev/null)
+done < "$pkglist"
 
 [[ $installed_count -gt 0 ]] || die "pacman -Q returned no packages"
 
-declare -A rows sev type cves refs dates fixed unfixed pkgs
+declare -A rows sev type cves refs dates fixed unfixed pkgs upkgs uver
 
 # One \x1f-separated row per (advisory, package) pair. An advisory only becomes
 # a row once a vulnerable installed package is found for it. \x1f is used
@@ -78,7 +119,9 @@ declare -A rows sev type cves refs dates fixed unfixed pkgs
 # Affected means: the tracker does not mark it "Not affected", AND either the
 # installed version is older than the fixed version, or the advisory is open
 # ("Vulnerable", no fix released) with the installed version still at or below
-# the vulnerable `affected` version.
+# the vulnerable `affected` version. An open advisory whose installed version
+# is NEWER than `affected` goes in the separate `unconfirmed` list: the tracker
+# never recorded a fix, so it may or may not still apply.
 while IFS=$'\x1f' read -r adv pkg affectedver fixedver severity typ cvelist ref date status; do
   [[ -n $pkg && -n ${installed[$pkg]:-} ]] || continue
   [[ $status == "Not affected" ]] && continue
@@ -97,6 +140,9 @@ while IFS=$'\x1f' read -r adv pkg affectedver fixedver severity typ cvelist ref 
       if (( rc <= 0 )); then
         unfixed[$adv]=1
         affected=1
+      else
+        upkgs[$adv]+="${upkgs[$adv]:+;}$pkg=$local_ver"
+        uver[$adv]=$affectedver
       fi
     else
       echo "warn: vercmp failed for $pkg ($local_ver vs $affectedver)" >&2
@@ -104,19 +150,15 @@ while IFS=$'\x1f' read -r adv pkg affectedver fixedver severity typ cvelist ref 
       affected=1
     fi
   fi
-  (( affected )) || continue
-  rows[$adv]=1
+  (( affected )) || [[ -n ${upkgs[$adv]:-} ]] || continue
+  (( affected )) && rows[$adv]=1
   sev[$adv]=$severity
   type[$adv]=$typ
   cves[$adv]=$cvelist
   refs[$adv]=$ref
   dates[$adv]=$date
-  pkgs[$adv]+="${pkgs[$adv]:+;}$pkg=$local_ver"
-done < <("$SENTRY_BIN_JQ" -r '.[] | . as $a | (($a.packages // []) | if length==0 then [""] else . end)[] | [
-  $a.name, ., ($a.affected // ""), ($a.fixed // ""), ($a.severity // ""),
-  ($a.type // ""), (($a.issues // []) | join("|")), ($a.reference // ""),
-  ($a.issue_date // $a.date // ""), ($a.status // "")
-] | join("\u001f")' "$CACHE_FILE")
+  (( affected )) && pkgs[$adv]+="${pkgs[$adv]:+;}$pkg=$local_ver"
+done < "$pairs"
 
 out=$(
   for adv in "${!rows[@]}"; do
@@ -142,9 +184,24 @@ out=$(
       )'
 )
 
-count=$(printf '%s' "$out" | "$SENTRY_BIN_JQ" 'length')
+unconfirmed=$(
+  for adv in "${!upkgs[@]}"; do
+    [[ -n ${rows[$adv]:-} ]] && continue
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
+      "$adv" "${upkgs[$adv]}" "${uver[$adv]}" "${sev[$adv]:-}" \
+      "${type[$adv]:-}" "${cves[$adv]:-}" "${dates[$adv]:-}" "${refs[$adv]:-}"
+  done |
+    "$SENTRY_BIN_JQ" -R -s -c '
+      split("\n") | map(select(length > 0) | split("\u001f") | {
+        name: .[0], packages: .[1], lastAffected: .[2], fixed: "",
+        unfixed: true, unconfirmed: true, severity: .[3], type: .[4],
+        cves: (.[5] | split("|") | map(select(length > 0))),
+        date: .[6], reference: .[7]
+      })'
+)
 
-printf '%s' "$out" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
+printf '%s' "$out" | "$SENTRY_BIN_JQ" -c --arg checked "$(sentry_file_time "$CACHE_FILE")" \
+  --argjson stale "$stale" --argjson skipped "$skipped" --slurpfile u <(printf '%s' "$unconfirmed") \
   --argjson installed "$installed_count" \
   '{ok:true, source:"arch", count:length, checkedAt:$checked,
-    installedChecked:$installed, advisories:.}'
+    installedChecked:$installed, advisories:., unconfirmed:$u[0], failed:$skipped, stale:$stale}'

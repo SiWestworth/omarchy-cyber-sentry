@@ -47,7 +47,7 @@ function filterByThreshold(rows, threshold) {
 }
 
 function affectedCount(archParsed, threshold) {
-  var list = archParsed && archParsed.advisories ? archParsed.advisories : []
+  var list = objectList(archParsed, "advisories")
   return filterByThreshold(list, threshold).length
 }
 
@@ -123,6 +123,8 @@ function archRow(a) {
     packages: String(a.packages || ""),
     fixed: String(a.fixed || ""),
     unfixed: a.unfixed === true,
+    unconfirmed: a.unconfirmed === true,
+    lastAffected: String(a.lastAffected || ""),
     cves: Array.isArray(a.cves) ? a.cves : [],
     date: String(a.date || ""),
     reference: String(a.reference || ""),
@@ -227,14 +229,207 @@ function osvRow(o) {
     packages: String(o.package || ""),
     fixed: "",
     unfixed: false,
-    cves: (o.aliases && o.aliases.length > 0) ? o.aliases : [],
+    cves: Array.isArray(o.aliases) ? o.aliases.filter(function(c) { return typeof c === "string" }) : [],
     date: "",
     reference: "",
     ecosystem: String(o.ecosystem || ""),
     version: String(o.version || ""),
     description: String(o.summary || ""),
-    references: o.references || []
+    references: o.references || [],
+    // A known-malicious package (OSV MAL- id or CWE-506), not just a buggy one.
+    malicious: o.malicious === true || /^MAL-/.test(String(o.id || ""))
   }
+}
+
+// binaudit-fetch finding: one Go/Rust program (or a set of programs from one
+// release) with known-vulnerable code built in. Shaped like osvRow() so it
+// lists in the Dev tab with the same delegate.
+function binaryRow(b) {
+  var libs = Array.isArray(b.libraries) ? b.libraries : []
+  var n = Number(b.vulnCount) || 0
+  var fixes = libs.slice(0, 4).map(function(l) {
+    return String(l.name) + " " + String(l.version) + (l.fixed ? " → " + String(l.fixed) : "")
+  })
+  return {
+    type: "osv",
+    binary: true,
+    id: n + (n === 1 ? " known vulnerability" : " known vulnerabilities"),
+    severity: String(b.severity || "UNKNOWN"),
+    packages: String(b.program || ""),
+    fixed: "",
+    unfixed: false,
+    cves: Array.isArray(b.cves) ? b.cves.filter(function(c) { return typeof c === "string" }) : [],
+    date: "",
+    reference: "",
+    ecosystem: String(b.language || "") + " program",
+    version: "",
+    paths: Array.isArray(b.paths) ? b.paths.map(String) : [],
+    description: "built in with " + String(b.toolchain || b.language || "")
+      + ". Update or rebuild it: " + fixes.join(", ") + (libs.length > 4 ? ", +" + (libs.length - 4) + " more" : "")
+      + (b.summary ? ". Worst: " + String(b.summary) : ""),
+    references: (Array.isArray(b.ids) ? b.ids : []).slice(0, 5).map(function(id) { return "https://osv.dev/vulnerability/" + id }),
+    malicious: b.malicious === true
+  }
+}
+
+// binaudit-fetch findings that have not been announced yet, at or above the
+// severity threshold. Keys are "bin:<program>:<advisory id>".
+function newProgramFindings(parsed, notified, threshold) {
+  // present: every qualifying key still in the result, announced or not, so the
+  // caller can keep them from being pruned (and re-announced) after 7 days.
+  var out = { keys: [], programs: [], urgent: false, present: [] }
+  objectList(parsed, "findings").forEach(function(f) {
+    if (!meetsThreshold(f.severity, threshold) && f.malicious !== true) return
+    var program = String(f.program || "")
+    var ids = Array.isArray(f.ids) ? f.ids : []
+    var all = ids.map(function(id) { return "bin:" + program + ":" + String(id) })
+    out.present = out.present.concat(all)
+    var keys = all.filter(function(k) { return !notified || notified[k] === undefined })
+    if (keys.length === 0) return
+    out.keys = out.keys.concat(keys)
+    out.programs.push(program)
+    if (f.malicious === true || severityRank(f.severity) >= 3) out.urgent = true
+  })
+  return out
+}
+
+// --- Host tab detail view ----------------------------------------------------
+// What a Host-tab row means and what to do about it, for the detail overlay
+// opened by clicking the row. Returns {title, text, command}: command is a
+// shell command worth running for this finding ("" when there is none). It
+// is only ever offered to copy or open in a terminal, never run by itself.
+var STATUS_WORDS = { ok: "OK", info: "Note", warn: "Warning", bad: "Problem", unknown: "Unknown" }
+var HOST_GUIDE = {
+  siglevel: { what: "Whether pacman only installs packages signed by a key it trusts, for every repository in /etc/pacman.conf.",
+    why: "The signature is how pacman knows a package really came from its packager. Without it, a hacked mirror or anyone on your network could hand you a modified package and pacman would install it.",
+    todo: "In /etc/pacman.conf, give each listed repository \"SigLevel = Required DatabaseOptional\" (or delete its SigLevel line to use the default) and remove any TrustAll.",
+    command: "sudoedit /etc/pacman.conf" },
+  firewall: { what: "Whether a firewall service (ufw, nftables, firewalld or iptables) is running and switched on.",
+    why: "A firewall decides which incoming connections reach programs listening on this machine, so a service you didn't mean to expose can't be reached from the network.",
+    todo: "Omarchy ships ufw: switch it on, then check its rules with \"sudo ufw status verbose\".",
+    command: "sudo ufw enable" },
+  ports: { what: "TCP services listening on an address other machines can reach (not loopback or a container/VM bridge).",
+    why: "Every listening service is a way in. If it has a bug, or weak or no login, anyone who can reach it can try it.",
+    todo: "Check each port is a service you meant to run. Stop the ones you don't need, or bind them to 127.0.0.1. The Reachable rows below show how well each is sandboxed.",
+    command: "ss -tlnp" },
+  secureboot: { what: "Whether the firmware only starts a bootloader and kernel signed with enrolled keys, and whether it was left in Setup Mode.",
+    why: "With Secure Boot off, malware that gets root can replace the bootloader or kernel and keep running below everything else, surviving reinstalls of user programs. Setup Mode lets anything enrol its own keys.",
+    todo: "Set it up with sbctl (Arch wiki: Unified Extensible Firmware Interface/Secure Boot), then switch Secure Boot on in the firmware settings. Check the current state with the command below.",
+    command: "sbctl status" },
+  encryption: { what: "Whether /, /home and swap sit on an encrypted (LUKS) device.",
+    why: "Without disk encryption, anyone holding the laptop can read every file, including saved passwords, keys and browser sessions, by booting another system.",
+    todo: "Encryption is easiest to add by reinstalling with encryption on. Converting in place (cryptsetup reencrypt) is possible but risky: back up everything first.",
+    command: "lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS" },
+  kernel: { what: "Kernel protections Arch turns on by default (symlink/hardlink/FIFO protections, ptrace scope), plus optional extras like hiding kernel addresses and lockdown.",
+    why: "These settings block common ways a program running as you can attack other programs or the kernel. A protection switched off usually means something changed it on purpose.",
+    todo: "Find what sets the value (grep -r in /etc/sysctl.d and /usr/lib/sysctl.d) and remove it. Optional extras go in a file such as /etc/sysctl.d/99-hardening.conf.",
+    command: "sysctl fs.protected_symlinks fs.protected_hardlinks fs.protected_fifos fs.protected_regular kernel.yama.ptrace_scope kernel.kptr_restrict kernel.dmesg_restrict" },
+  ssh: { what: "How the SSH server (sshd) lets people log in, when it's running: passwords, keyboard-interactive logins and root logins.",
+    why: "SSH servers reachable from the internet get password-guessing attempts within minutes. Key-only logins stop that whole class of attack.",
+    todo: "Put \"PasswordAuthentication no\", \"KbdInteractiveAuthentication no\" and \"PermitRootLogin no\" in a file in /etc/ssh/sshd_config.d/, check you can still log in with your key, then run: sudo systemctl reload sshd",
+    command: "sudoedit /etc/ssh/sshd_config.d/10-hardening.conf" },
+  ioc: { what: "Leftovers of known malware: the rat-agent service the July 2025 AUR malware installed, and a non-empty /etc/ld.so.preload (which loads a library into every program).",
+    why: "Either one means something has had root on this machine.",
+    todo: "Disconnect from the network. From another device, change the passwords and tokens this machine had access to. Then remove the malicious package and files, or better, reinstall. The command below shows what is there.",
+    command: "systemctl list-unit-files 'rat-agent*'; cat /etc/ld.so.preload" },
+  persistence: { what: "Places a program can make itself start automatically: systemd units and user services, XDG autostart, pacman hooks, /etc/profile.d and Hyprland exec lines. Files a package installed are left out.",
+    why: "Malware almost always adds itself to one of these to come back after a reboot. A new entry you don't recognise is worth a look.",
+    todo: "Check each entry below is something you or a program you trust added. If they're all yours, press Accept in the list and they won't be flagged again." },
+  integrity: { what: "A weekly check (as root) of every installed file against the size and checksum pacman recorded when it installed the package.",
+    why: "A program, library or boot file that no longer matches its package was changed after install, by you, by a careless script or by malware.",
+    todo: "If you didn't change the files yourself, reinstall the packages they belong to, then look for how they were changed." },
+  expose: { what: "A service other machines can reach, with systemd's sandboxing score (0 = locked down, 10 = runs with full rights).",
+    why: "If a network-facing service has a bug, the sandbox decides how much an attacker gets: a well-sandboxed service can't read your files or change the system.",
+    todo: "Stop it if you don't need it, or keep it behind the firewall. To sandbox it, add hardening to a drop-in (sudo systemctl edit <unit>): see what systemd suggests with the command below." },
+  discovery: { what: "Programs that listen for local-network discovery: mDNS (printers, Chromecasts), LLMNR, DHCP and SSDP.",
+    why: "Desktops use these on purpose to find printers, screens and the router. They are normal, but they do answer anyone on the same network.",
+    todo: "Nothing to do on a trusted network. On public Wi-Fi, the firewall keeps them from being reached." },
+  ext: { what: "Editor and browser extensions: Microsoft's list of malicious VS Code extensions, hidden invisible-character code (the GlassWorm technique), browser extensions loaded from outside the store, and unsigned Firefox add-ons.",
+    why: "Extensions run with your editor's or browser's full access: your code, tokens, cookies and every page you visit.",
+    todo: "Remove anything flagged that you didn't install on purpose, then change the passwords and tokens it could reach." },
+  pkgbuild: { what: "Warning signs in the build and install scripts of AUR and other foreign packages: downloads run as code, hidden code, paste sites, bare IP addresses.",
+    why: "The July 2025 AUR malware hid in exactly these scripts. AUR packages are not reviewed; the script is the package.",
+    todo: "Read the flagged lines. If you can't tell what they do or why, remove the package and report it on its AUR page." },
+  eol: { what: "Software whose release line no longer gets security fixes, from endoflife.date.",
+    why: "Once a release line is end-of-life, new holes in it are never fixed, and often never even checked against it.",
+    todo: "Move to a supported release line." }
+}
+function hostGuideKey(row) {
+  var id = String(row && row.id || "")
+  if (id === "expose:discovery") return "discovery"
+  var k = id.split(":")[0]
+  return HOST_GUIDE[k] ? k : ""
+}
+function hostCommand(row, key) {
+  var g = HOST_GUIDE[key] || {}
+  if (key === "integrity") {
+    if (row.id === "integrity:stale") return "systemctl status cyber-sentry-integrity.timer"
+    if (Array.isArray(row.packages) && row.packages.length > 0) return "sudo pacman -S " + row.packages.join(" ")
+    return row.status === "info" && /Not set up/.test(row.detail) ? INTEGRITY_SETUP : ""
+  }
+  if (key === "expose") return row.scored && row.unit ? "systemd-analyze security " + row.unit : "ss -tulnp"
+  if (key === "pkgbuild") return row.package ? "pacman -Qi " + row.package : ""
+  if (key === "ext") {
+    if ((row.kind === "malicious" || row.kind === "hidden-code") && row.extId) {
+      var cli = { "VS Code": "code", "VS Code Insiders": "code-insiders", "Code - OSS": "code-oss", "VSCodium": "codium", "Cursor": "cursor", "Windsurf": "windsurf" }[row.where]
+      return cli ? cli + " --uninstall-extension " + row.extId : ""
+    }
+    return ""
+  }
+  if (key === "eol") {
+    if (row.source === "mise") return "mise ls " + (row.name || "")
+    if (row.source === "flatpak") return "flatpak update"
+    return ""
+  }
+  if (key === "firewall" && /No firewall service/.test(String(row.detail))) return "sudo systemctl enable --now ufw && sudo ufw enable"
+  return g.command || ""
+}
+function hostDetail(row) {
+  if (!row || typeof row !== "object") return { title: "", text: "", command: "" }
+  var key = hostGuideKey(row)
+  var g = HOST_GUIDE[key] || {}
+  var lines = [(STATUS_WORDS[row.status] || String(row.status || "")) + ": " + String(row.detail || "")]
+  var list = Array.isArray(row.entries) ? row.entries : Array.isArray(row.files) ? row.files : []
+  if (list.length > 0) lines.push("", (row.entries ? "Entries:" : "Files:"), list.join("\n"))
+  if (g.what) lines.push("", "What this checks", g.what)
+  if (g.why) lines.push("", "Why it matters", g.why)
+  // Advice is for a finding; a clean result doesn't need it.
+  if (g.todo && row.status !== "ok") lines.push("", "What to do", g.todo)
+  return { title: String(row.label || ""), text: lines.join("\n"),
+    command: row.status === "ok" ? "" : hostCommand(row, key) }
+}
+
+// expose-fetch result as Host-tab rows: services other machines can reach,
+// least sandboxed first.
+var REACH_TEXT = { all: "every network", network: "your network" }
+function exposeChecks(parsed) {
+  if (!parsed || parsed.ok !== true || !Array.isArray(parsed.services)) return []
+  var rows = [], discovery = []
+  var fw = parsed.firewall === true
+  parsed.services.forEach(function(s) {
+    if (!s || typeof s !== "object") return
+    var name = String(s.name || s.unit || "?")
+    var ports = Array.isArray(s.ports) ? s.ports.join(", ") : ""
+    if (s.discovery) { discovery.push(name + " (" + ports + ")"); return }
+    var score = typeof s.exposure === "number" ? s.exposure : null
+    var sandbox = score !== null
+      ? "sandbox score " + score.toFixed(1) + " of 10" + (score >= 9 ? ", almost no sandboxing" : score >= 7 ? ", weak sandboxing" : "")
+      : s.kind === "app" ? "a desktop app, running with all your permissions" : "sandboxing unknown"
+    var weak = score === null || score >= 9
+    var status = !fw && weak ? "warn" : weak || !fw ? "info" : "ok"
+    var tip = score !== null && s.unit ? ". Details: systemd-analyze security " + s.unit : ""
+    rows.push({ id: "expose:" + (s.unit || name) + ":" + ports, label: "Reachable: " + name, status: status,
+      unit: String(s.unit || ""), kind: String(s.kind || ""), scored: score !== null,
+      detail: ports + " open to " + (REACH_TEXT[s.reach] || "the network") + "; " + sandbox
+        + (fw ? ". The firewall decides who can connect" : ". No firewall is running") + tip })
+  })
+  if (rows.length === 0)
+    rows.push({ id: "expose", label: "Reachable services", status: "ok",
+      detail: "Nothing listens for other machines" + (parsed.localOnly > 0 ? " (" + parsed.localOnly + " sockets listen only on this computer or for its containers and VMs)" : "") })
+  if (discovery.length > 0)
+    rows.push({ id: "expose:discovery", label: "Network discovery", status: "info",
+      detail: "Normal for a desktop (finding printers, screens, the router): " + discovery.join(", ") })
+  return rows
 }
 
 // Trivy finding for a local container image. Field-shape-compatible with
@@ -278,22 +473,33 @@ function alertRow(a) {
 
 // --- Build combined rows ---------------------------------------------------
 
-function buildRows(archParsed, kevParsed, nvdParsed, alertsParsed, osvParsed, ghsaParsed, trivyParsed) {
+// The real objects in parsed[key]; anything else in a feed is ignored.
+function objectList(parsed, key) {
+  var list = parsed ? parsed[key] : null
+  if (!Array.isArray(list)) return []
+  return list.filter(function(x) { return x !== null && typeof x === "object" && !Array.isArray(x) })
+}
+
+function buildRows(archParsed, kevParsed, nvdParsed, alertsParsed, osvParsed, ghsaParsed, trivyParsed, binParsed) {
   var rows = []
-  var archList = archParsed && archParsed.advisories ? archParsed.advisories : []
+  var archList = objectList(archParsed, "advisories")
   for (var i = 0; i < archList.length; i++) rows.push(archRow(archList[i]))
-  var kevList = kevParsed && kevParsed.vulnerabilities ? kevParsed.vulnerabilities : []
+  var openList = objectList(archParsed, "unconfirmed")
+  for (var u = 0; u < openList.length; u++) rows.push(archRow(openList[u]))
+  var kevList = objectList(kevParsed, "vulnerabilities")
   for (var j = 0; j < kevList.length; j++) rows.push(kevRow(kevList[j]))
-  var nvdList = nvdParsed && nvdParsed.cves ? nvdParsed.cves : []
+  var nvdList = objectList(nvdParsed, "cves")
   for (var k = 0; k < nvdList.length; k++) rows.push(nvdRow(nvdList[k]))
-  var alertList = alertsParsed && alertsParsed.advisories ? alertsParsed.advisories : []
+  var alertList = objectList(alertsParsed, "advisories")
   for (var l = 0; l < alertList.length; l++) rows.push(alertRow(alertList[l]))
-  var osvList = osvParsed && osvParsed.findings ? osvParsed.findings : []
+  var osvList = objectList(osvParsed, "findings")
   for (var m = 0; m < osvList.length; m++) rows.push(osvRow(osvList[m]))
-  var ghsaList = ghsaParsed && ghsaParsed.advisories ? ghsaParsed.advisories : []
+  var ghsaList = objectList(ghsaParsed, "advisories")
   for (var n = 0; n < ghsaList.length; n++) rows.push(ghsaRow(ghsaList[n]))
-  var trivyList = trivyParsed && trivyParsed.findings ? trivyParsed.findings : []
+  var trivyList = objectList(trivyParsed, "findings")
   for (var o = 0; o < trivyList.length; o++) rows.push(trivyRow(trivyList[o]))
+  var binList = objectList(binParsed, "findings")
+  for (var b = 0; b < binList.length; b++) rows.push(binaryRow(binList[b]))
   return rows
 }
 
@@ -326,68 +532,169 @@ function exploitMerge(rows, exploitdbParsed) {
   return rows
 }
 
-// installMerge runs on every enrichedRows recompute (Panel.qml), which fires
-// once per completed fetch source — but installedMap itself only changes
-// once, at startup (Panel.qml's installedProcess runs a single "pacman -Q",
-// not part of refresh()). Caching the joined haystack by installedMap's
-// identity means the ~9 recomputes an unpause burst triggers reuse the same
-// derived haystack instead of rebuilding it from scratch each time.
-//
-// The haystack is every lowercased installed package name joined with U+0000
-// (a byte that can never appear in a package/vendor/product name), so
-// kevMatchesInstalled can test "does this substring occur in any installed
-// name" with one native String.indexOf() instead of looping every package
-// name in JS. U+0000 as separator (rather than no separator, or one that
-// could plausibly appear in a name) guarantees a match can never span two
-// package names, since the search pattern itself never contains U+0000.
-var _installedHaystackCacheKey = null
-var _installedHaystackCache = null
-
-function installMerge(rows, installedMap) {
-  if (!installedMap) return rows
-  var haystack
-  if (_installedHaystackCacheKey === installedMap) {
-    haystack = _installedHaystackCache
-  } else {
-    var namesLower = Object.keys(installedMap).map(function(n) {
-      return String(n).toLowerCase()
-    })
-    haystack = " " + namesLower.join(" ") + " "
-    _installedHaystackCacheKey = installedMap
-    _installedHaystackCache = haystack
-  }
+// Adds Metasploit/nuclei evidence (weapon-fetch) and marks rows whose CVE is
+// in CISA KEV even when the row came from another feed (an Arch advisory or
+// a Dev finding for a bug that is being exploited right now).
+function weaponMerge(rows, weaponParsed, kevParsed, exploitedParsed) {
+  var matches = weaponParsed && weaponParsed.ok === true && weaponParsed.matches ? weaponParsed.matches : {}
+  // EUVD / VulnCheck (exploited-fetch): {CVE: ["EUVD", "VulnCheck"]}
+  var exploited = exploitedParsed && exploitedParsed.ok === true && exploitedParsed.cves && typeof exploitedParsed.cves === "object"
+    ? exploitedParsed.cves : {}
+  var kev = {}
+  objectList(kevParsed, "vulnerabilities").forEach(function(v) { if (v.cveID) kev[String(v.cveID)] = true })
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i]
-    if (row.type !== "kev") continue
-    row.installed = kevMatchesInstalled(row.vendor, row.product, haystack)
+    var cve = firstCve(row)
+    if (!cve) continue
+    // A program row bundles many CVEs: use the first one with any evidence.
+    if (row.binary && row.cves.length > 1) {
+      for (var c = 0; c < row.cves.length; c++) {
+        var x = String(row.cves[c])
+        if (kev[x] || exploited[x] || matches[x]) { cve = x; break }
+      }
+    }
+    if (kev[cve]) row.inKev = true
+    var by = exploited[cve]
+    if (by && by.length > 0) row.exploitedBy = Array.prototype.slice.call(by).map(String)
+    var w = matches[cve]
+    if (w && typeof w === "object") {
+      var rank = Number(w.m)
+      if (w.m !== undefined && !isNaN(rank)) { row.msfRank = rank; row.msfName = String(w.mn || "") }
+      if (w.n === true) row.nuclei = true
+    }
   }
   return rows
 }
 
-// Fuzzy match: true if the product (or a long-enough vendor name) occurs as
-// a substring of any installed package name. Handles cases like
-// vendor="Acme" product="Widget" matching package "acme-widget" or just
-// "widget". Takes the joined haystack built by installMerge (see above)
-// rather than deriving or looping it itself.
-//
-// This used to also check "do vendor AND product both occur in the SAME
-// package name" (a per-package loop, checking pkg.indexOf(v) and
-// pkg.indexOf(p) together) to avoid a false match when the vendor name and
-// product name happen to occur in two unrelated packages. That check was
-// dead code: within a single package's loop iteration, the compound check
-// can only be reached when the direct product check on that same package
-// just failed (pkg.indexOf(p) < 0) — but the compound check also requires
-// pkg.indexOf(p) >= 0, which was just shown false, so it can never
-// contribute a match. Removing it doesn't change behavior (verified against
-// live KEV/package data — 0 mismatches across 1,710 real rows) and is what
-// makes this a single haystack search rather than a per-package loop.
-function kevMatchesInstalled(vendor, product, haystack) {
-  var v = String(vendor || "").toLowerCase()
-  var p = String(product || "").toLowerCase()
-  if (p && haystack.indexOf(p) >= 0) return true
-  // Vendor-only match for long-enough vendor names (avoid false positives on "a")
-  if (v && v.length >= 4 && haystack.indexOf(v) >= 0) return true
-  return false
+var MSF_RANKS = { 600: "excellent", 500: "great", 400: "good", 300: "normal", 200: "average", 100: "low", 0: "manual" }
+
+// The single strongest piece of exploitation evidence for a row, strongest
+// first: exploited in the wild > reliable Metasploit module (great or
+// excellent) > any public exploit (other Metasploit modules, ExploitDB) >
+// a nuclei template (scannable at scale). The Exploited tab's own KEV rows
+// skip level 4, which their tab already says. level 0 = none.
+function exploitEvidence(row) {
+  if (!row) return { level: 0, label: "", reason: "" }
+  if (row.type !== "kev" && (row.inKev || (row.exploitedBy && row.exploitedBy.length > 0))) {
+    var who = (row.inKev ? ["CISA KEV"] : []).concat(row.exploitedBy || [])
+    return { level: 4, label: "EXPLOITED", reason: "being exploited in the wild (" + who.join(", ") + ")" }
+  }
+  var msf = row.msfRank !== undefined && row.msfRank !== null ? Number(row.msfRank) : -1
+  var rankName = MSF_RANKS[msf] || ""
+  if (msf >= 500)
+    return { level: 3, label: "METASPLOIT", reason: "ready-made Metasploit module (" + rankName + " reliability): " + (row.msfName || "") }
+  if (msf >= 0)
+    return { level: 2, label: "EXPLOIT", reason: "Metasploit module (" + rankName + " reliability): " + (row.msfName || "") }
+  if (row.exploitTitles && row.exploitTitles.length > 0)
+    return { level: 2, label: "EXPLOIT", reason: "public exploit on ExploitDB: " + row.exploitTitles[0] }
+  if (row.nuclei)
+    return { level: 1, label: "SCANNABLE", reason: "nuclei template: anyone can scan the internet for it" }
+  return { level: 0, label: "", reason: "" }
+}
+
+// Set of normalized installed package names, cached by installedMap identity
+// because installMerge runs on every enrichedRows recompute.
+var _installedNamesKey = null
+var _installedNames = null
+
+function normalizeName(text) {
+  return String(text || "").toLowerCase().replace(/[^a-z0-9+]+/g, "-").replace(/^-+|-+$/g, "")
+}
+
+function installedNameSet(installedMap) {
+  if (_installedNamesKey === installedMap) return _installedNames
+  var set = Object.create(null)
+  Object.keys(installedMap).forEach(function(raw) {
+    var n = normalizeName(raw).replace(/^lib32-/, "").replace(/-(bin|git)$/, "")
+    set[n] = raw
+    // freetype2 -> freetype, so a versioned package name still matches.
+    var bare = n.replace(/[0-9]+$/, "")
+    if (bare.length >= 5 && !set[bare]) set[bare] = raw
+  })
+  _installedNamesKey = installedMap
+  _installedNames = set
+  return set
+}
+
+// Asks fix-fetch about unconfirmed Arch rows and KEV rows matched to an
+// installed package: "CVE:package[:last affected version]".
+function fixArgs(rows) {
+  var seen = Object.create(null), out = []
+  var add = function(s) { if (!seen[s]) { seen[s] = true; out.push(s) } }
+  rows.forEach(function(r) {
+    if (r.type === "arch" && r.unconfirmed) {
+      rowPackages(r).forEach(function(p) {
+        r.cves.forEach(function(c) { add(c + ":" + p + ":" + r.lastAffected) })
+      })
+    } else if (r.type === "kev" && r.installed && r.matchedPackage) {
+      add(r.id + ":" + r.matchedPackage)
+    }
+  })
+  return out
+}
+
+function rowPackages(row) {
+  return String(row.packages || "").split(";").map(function(p) { return p.split("=")[0] })
+    .filter(function(p) { return p !== "" })
+}
+
+// Drops unconfirmed rows whose every CVE is proven patched in every listed
+// package, and takes the INSTALLED tag off patched KEV rows.
+function fixMerge(rows, fixParsed) {
+  if (!fixParsed || fixParsed.ok !== true || !fixParsed.fixed) return rows
+  var fixed = fixParsed.fixed
+  return rows.filter(function(r) {
+    if (r.type === "kev" && r.installed && fixed[r.id + "|" + r.matchedPackage]) {
+      r.installed = false
+      r.patched = true
+    }
+    if (r.type !== "arch" || !r.unconfirmed || r.cves.length === 0) return true
+    var pkgs = rowPackages(r)
+    return !(pkgs.length > 0 && pkgs.every(function(p) {
+      return r.cves.every(function(c) { return !!fixed[c + "|" + p] })
+    }))
+  })
+}
+
+function installMerge(rows, installedMap) {
+  if (!installedMap) return rows
+  var names = installedNameSet(installedMap)
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i]
+    if (row.type !== "kev") continue
+    row.matchedPackage = kevMatchesInstalled(row.vendor, row.product, names)
+    row.installed = row.matchedPackage !== ""
+  }
+  return rows
+}
+
+// Products whose Arch package name differs from the KEV product name.
+var KEV_ALIASES = {
+  "linux/kernel": ["linux", "linux-lts", "linux-zen", "linux-hardened"],
+  "linux/linux-kernel": ["linux", "linux-lts", "linux-zen", "linux-hardened"],
+  "google/chromium": ["chromium", "google-chrome"],
+  "google/chromium-v8": ["chromium", "google-chrome"],
+  "google/chrome": ["chromium", "google-chrome"],
+  "google/chromium-v8-engine": ["chromium", "google-chrome"]
+}
+
+// Matches if the product is a whole installed package name, alone ("sudo") or
+// with its vendor ("acme-widget"). Returns that package, or "".
+// Never substring or vendor-only: those
+// matched "Windows" to kwindowsystem. Matches by name, not version.
+function kevMatchesInstalled(vendor, product, names) {
+  var v = normalizeName(vendor)
+  var parts = String(product || "").split(/,|\band\b/i)
+  for (var i = 0; i < parts.length; i++) {
+    var p = normalizeName(parts[i])
+    if (!p) continue
+    if (names[v + "-" + p]) return names[v + "-" + p]
+    // One- and two-letter product names are too vague to match alone.
+    if (p.length >= 3 && names[p]) return names[p]
+    var aliases = KEV_ALIASES[v + "/" + p] || (v === "google" && p.indexOf("chromium") === 0 ? KEV_ALIASES["google/chromium"] : [])
+    for (var k = 0; k < aliases.length; k++) if (names[aliases[k]]) return names[aliases[k]]
+  }
+  return ""
 }
 
 // --- Filtering -------------------------------------------------------------
@@ -402,8 +709,15 @@ function kevRecentFilter(rows, days) {
   })
 }
 
+// Confirmed advisories only: this drives notifications.
 function archRows(rows) {
-  return rows.filter(function(r) { return r.type === "arch" })
+  return rows.filter(function(r) { return r.type === "arch" && !r.unconfirmed })
+}
+
+// Open advisories whose installed version is newer than the last one Arch
+// recorded as affected. Shown, but never counted in the badge or notified.
+function unconfirmedRows(rows) {
+  return rows.filter(function(r) { return r.type === "arch" && r.unconfirmed })
 }
 
 function kevRows(rows) {
@@ -420,6 +734,167 @@ function alertRows(rows) {
 
 function ghsaRows(rows) {
   return rows.filter(function(r) { return r.type === "ghsa" })
+}
+
+// Installed dev packages OSV knows to be malicious, one entry per
+// ecosystem+package+version (a package can match several MAL-/GHSA ids).
+// Deliberately ignores the severity threshold, search and dismissals: an
+// installed piece of malware always needs attention.
+function maliciousPackages(osvParsed) {
+  var seen = {}
+  var out = []
+  objectList(osvParsed, "findings").forEach(function(f) {
+    var row = osvRow(f)
+    if (!row.malicious) return
+    var key = row.ecosystem + "\u001f" + row.packages + "\u001f" + row.version
+    if (seen[key]) { seen[key].ids.push(row.id); return }
+    seen[key] = { key: key, ecosystem: row.ecosystem, name: row.packages, version: row.version, ids: [row.id] }
+    out.push(seen[key])
+  })
+  return out
+}
+
+// CISA's SSVC triage values (from cve-fetch's "ssvc" field) as a line for
+// the CVE detail view, with a plain-language reading. Empty when CISA has
+// not assessed the CVE, so the detail text is unchanged in that case.
+function ssvcText(ssvc) {
+  if (!ssvc || typeof ssvc !== "object") return ""
+  var ex = String(ssvc.exploitation || "").toLowerCase()
+  var au = String(ssvc.automatable || "").toLowerCase()
+  var ti = String(ssvc.technicalImpact || "").toLowerCase()
+  if (!ex && !au && !ti) return ""
+  var verdict
+  if (ex === "active") verdict = au === "yes" || ti === "total" ? "attacks are happening now: patch immediately" : "attacks are happening now: patch soon"
+  else if (ex === "poc") verdict = "public exploit code exists: patch soon"
+  else if (ex === "none") verdict = au === "yes" && ti === "total" ? "no known exploitation yet, but easy to mass-exploit if it starts" : "no known exploitation yet"
+  else verdict = ""
+  var fields = []
+  if (ex) fields.push("exploitation " + ex)
+  if (au) fields.push("automatable " + au)
+  if (ti) fields.push("impact " + ti)
+  return "CISA triage (SSVC): " + fields.join(" · ") + (verdict ? " — " + verdict : "") + "\n"
+}
+
+// eol-fetch items as Host-tab rows (same {id,label,status,detail} shape as
+// posture-fetch checks). Already end-of-life is a warning; ending within 90
+// days is a note.
+var EOL_NAMES = { nodejs: "Node.js", python: "Python", ruby: "Ruby", go: "Go", linux: "Linux kernel",
+  electron: "Electron", qt: "Qt", "docker-engine": "Docker Engine" }
+// One row per release line and source: two mise installs of Node 25, or
+// Arch's "electron" meta package next to the electron44 it points at, are
+// one row listing both. The id names the release line, not the exact
+// version, so a patch update within a dead line doesn't count as new.
+function eolChecks(eolParsed) {
+  var groups = [], byKey = {}
+  objectList(eolParsed, "items").forEach(function(it) {
+    var key = it.source === "flatpak" ? "flatpak:" + it.name : it.source + ":" + it.product + ":" + it.cycle
+    if (!byKey[key]) { byKey[key] = { key: key, first: it, items: [] }; groups.push(byKey[key]) }
+    byKey[key].items.push(it)
+  })
+  return groups.map(function(g) {
+    var it = g.first
+    var product = String(it.product || "")
+    var nice = EOL_NAMES[product] || product
+    var label = (it.eol ? "End of life: " : "Ending soon: ") + nice + " " + (it.cycle || "")
+    var what = it.source === "mise"
+      ? g.items.map(function(x) { return x.version }).join(", ") + " (mise)"
+      : g.items.map(function(x) { return "package " + x.name + " " + x.version }).join(", ")
+    var several = g.items.length > 1
+    var detail
+    if (it.source === "flatpak") detail = it.name + " — " + (it.note || "marked end-of-life by its remote")
+    else if (it.eol) detail = what + (several ? " no longer get" : " no longer gets") + " security fixes"
+      + (it.eolFrom ? " (since " + it.eolFrom + ")" : "") + ". Move to a supported release."
+    else detail = what + (several ? " stop" : " stops") + " getting security fixes on " + it.eolFrom + "."
+    return { id: "eol:" + g.key, label: label,
+      status: it.eol ? "warn" : "info", detail: detail,
+      source: String(it.source || ""), name: String(it.name || ""), product: product,
+      versions: g.items.map(function(x) { return String(x.version) }) }
+  })
+}
+
+// ext-fetch results as Host-tab rows: one per finding, plus one summary row
+// saying what was checked (so a clean result is visible, not just silent).
+var EXT_KINDS = { malicious: ["Malicious extension", "bad"], "hidden-code": ["Hidden code in extension", "bad"],
+  sideloaded: ["Browser extension from outside the store", "warn"], unsigned: ["Unsigned browser add-on", "warn"] }
+function extChecks(extParsed) {
+  if (!extParsed || extParsed.ok !== true) return []
+  var rows = objectList(extParsed, "findings").map(function(f) {
+    var k = EXT_KINDS[f.kind] || ["Extension", "warn"]
+    return { id: "ext:" + f.kind + ":" + f.where + ":" + f.id + ":" + (f.version || ""),
+      label: k[0] + ": " + f.id, status: k[1], kind: String(f.kind || ""), extId: String(f.id || ""), where: String(f.where || ""),
+      detail: f.where + (f.version ? " · " + f.version : "") + " — " + f.detail }
+  })
+  var parts = objectList(extParsed, "editors").concat(objectList(extParsed, "browsers"))
+    .filter(function(e) { return e.count > 0 })
+    .map(function(e) { return e.count + " " + (e.editor || e.browser) })
+  if (parts.length === 0) return rows
+  var listNote = extParsed.listOk === false
+    ? "Microsoft's malicious-extension list couldn't be downloaded, so only the hidden-code check ran"
+    : "none on Microsoft's list of " + extParsed.listSize + " malicious extensions" + (rows.length === 0 ? ", no hidden code" : "")
+  rows.unshift({ id: "ext:summary", label: "Extensions", status: extParsed.listOk === false ? "unknown" : (rows.length > 0 ? "info" : "ok"),
+    detail: "Checked " + parts.join(", ") + ": " + listNote })
+  return rows
+}
+
+// pkgbuild-fetch results as Host-tab rows: one per finding, plus a summary.
+var PKGBUILD_KINDS = {
+  "pipe-to-shell": "downloads a script and runs it",
+  "hidden-code": "decodes or evaluates hidden code",
+  "paste-host": "uses a paste site or Discord as a download source",
+  "raw-ip": "downloads from a bare IP address",
+  "inline-script": "runs inline network code",
+  "install-download": "its root install script downloads something",
+  "build-download": "downloads outside its checksummed sources while building" }
+function pkgbuildChecks(parsed) {
+  if (!parsed || parsed.ok !== true) return []
+  var rows = objectList(parsed, "findings").map(function(f) {
+    return { id: "pkgbuild:" + f.package + ":" + f.kind + ":" + f.line, label: "AUR package " + f.package + " " + (PKGBUILD_KINDS[f.kind] || f.kind),
+      package: String(f.package || ""), kind: String(f.kind || ""),
+      status: f.status === "warn" ? "warn" : "info",
+      detail: f.file + ", line " + f.line + ": " + String(f.text || "").replace(/^\s+/, "") }
+  })
+  if (!parsed.packages) return rows
+  var warns = rows.filter(function(r) { return r.status === "warn" }).length
+  rows.unshift({ id: "pkgbuild:summary", label: "AUR build scripts", status: warns > 0 ? "info" : "ok",
+    detail: "Checked the install scripts of " + parsed.packages + " foreign package" + (parsed.packages === 1 ? "" : "s")
+      + " and " + parsed.withBuildScript + " cached build script" + (parsed.withBuildScript === 1 ? "" : "s")
+      + (warns > 0 ? "" : ": no known warning signs") + ". A pattern check catches common tricks, not every one." })
+  return rows
+}
+
+// integrity-fetch result as Host-tab rows.
+var INTEGRITY_SETUP = "sudo ~/.config/omarchy/plugins/cyber.sentry/integrity-install"
+function integrityChecks(parsed) {
+  if (!parsed || parsed.ok !== true) return []
+  var label = "Package file integrity"
+  if (parsed.available === false)
+    return [{ id: "integrity", label: label, status: "info",
+      detail: "Not set up: it checks every installed file against pacman's records weekly, which needs root. To set it up, run: " + INTEGRITY_SETUP }]
+  if (parsed.pending)
+    return [{ id: "integrity", label: label, status: "info", detail: "Set up; the first check is still running" }]
+  var files = Array.isArray(parsed.files) ? parsed.files : []
+  var changed = files.filter(function(f) { return f.kind === "changed" })
+  var when = parsed.ageDays === 0 ? "today" : parsed.ageDays === 1 ? "yesterday" : parsed.ageDays + " days ago"
+  var rows = []
+  if (parsed.stale)
+    rows.push({ id: "integrity:stale", label: label, status: "warn",
+      detail: "Last checked " + when + ": the weekly timer isn't running (systemctl status cyber-sentry-integrity.timer)" })
+  if (changed.length > 0) {
+    rows.push({ id: "integrity:changed:" + changed.map(function(f) { return f.path }).join(","), label: "Changed package files", status: "warn",
+      packages: changed.map(function(f) { return String(f.package) }).filter(function(p, i, a) { return a.indexOf(p) === i }),
+      files: changed.map(function(f) { return f.path + " (" + f.package + ": " + f.why + ")" }),
+      detail: "These no longer match what their package installed — reinstall the package (sudo pacman -S <name>) unless you changed them yourself:\n"
+        + changed.slice(0, 8).map(function(f) { return f.path + " (" + f.package + ": " + f.why + ")" }).join("\n")
+        + (changed.length > 8 ? "\n+" + (changed.length - 8) + " more" : "") })
+  } else if (!parsed.stale) {
+    var notes = []
+    if (parsed.perms > 0) notes.push(parsed.perms + " with different permissions or owner")
+    if (parsed.other > 0) notes.push(parsed.other + " other changed file" + (parsed.other === 1 ? "" : "s") + " outside program folders")
+    if (parsed.missing > 0) notes.push(parsed.missing + " missing")
+    rows.push({ id: "integrity", label: label, status: "ok",
+      detail: "No program, library or boot files changed (checked " + when + ")" + (notes.length ? ". Also: " + notes.join(", ") : "") })
+  }
+  return rows
 }
 
 function osvRows(rows) {
@@ -510,6 +985,13 @@ function foreignPackages(aurList, flatpakList) {
   return sortByName(tagged)
 }
 
+// For text handed to Omarchy parts that may read it as markup (the bar
+// tooltip, notifications): no tag can survive without angle brackets.
+function safeText(text, max) {
+  return String(text === undefined || text === null ? "" : text)
+    .replace(/</g, "\u2039").replace(/>/g, "\u203a").slice(0, max || 500)
+}
+
 function firstCve(row) {
   // Deliberately duck-typed rather than Array.isArray(): rows read back out
   // of a ListView delegate's `modelData` marshal `cves` into a QML sequence
@@ -521,7 +1003,8 @@ function firstCve(row) {
 }
 
 function hasExploit(row) {
-  return !!(row && row.exploitTitles && row.exploitTitles.length > 0)
+  return !!(row && ((row.exploitTitles && row.exploitTitles.length > 0)
+    || (row.msfRank !== undefined && row.msfRank !== null)))
 }
 
 // Remediation is only ever a full-system update (never a per-package install) —
@@ -540,7 +1023,7 @@ function archFixState(row) {
 // with no released version). Same "always a full-system update" rule as
 // archFixState — this only counts, it never composes a different command.
 function fixableSummary(rows) {
-  var archOnly = rows.filter(function(r) { return r && r.type === "arch" })
+  var archOnly = rows.filter(function(r) { return r && r.type === "arch" && !r.unconfirmed })
   var fixable = archOnly.filter(function(r) { return !r.unfixed && r.fixed }).length
   return { fixable: fixable, total: archOnly.length }
 }
@@ -574,18 +1057,25 @@ function riskScore(row) {
   var reasons = []
   if (!row) return { tier: "LOW", points: 0, reasons: reasons }
 
-  if (row.type === "kev") {
+  if (row.type === "kev" || row.inKev) {
     points += 40
     reasons.push("actively exploited in the wild (CISA KEV)")
+  } else if (row.exploitedBy && row.exploitedBy.length > 0) {
+    points += 40
+    reasons.push("reported exploited in the wild (" + row.exploitedBy.join(", ") + ")")
   }
   if (row.ransomware) {
     points += 30
     reasons.push("used in ransomware campaigns")
   }
-  if (row.exploitTitles && row.exploitTitles.length > 0) {
-    points += 20
-    reasons.push("public exploit available")
-  }
+  // Exploit evidence overlaps (one bug is often in Metasploit, ExploitDB and
+  // nuclei at once), so only the strongest kind scores, not the sum.
+  var msf = row.msfRank !== undefined && row.msfRank !== null ? Number(row.msfRank) : -1
+  var exploitPoints = 0
+  if (msf >= 500) { exploitPoints = 30; reasons.push("reliable Metasploit module") }
+  else if (msf >= 0 || (row.exploitTitles && row.exploitTitles.length > 0)) { exploitPoints = 20; reasons.push("public exploit available") }
+  else if (row.nuclei) { exploitPoints = 10; reasons.push("scannable at scale (nuclei template)") }
+  points += exploitPoints
   var epss = parseFloat(row.epss || "0")
   if (!isNaN(epss) && epss > 0) {
     if (epss >= 0.5) {
@@ -607,11 +1097,18 @@ function riskScore(row) {
 
 // --- Notification helpers --------------------------------------------------
 
-function newNotifiable(rows, notified, now, cooldownMs) {
+// A row is notifiable the first time it appears, or when it reappears after
+// being missing from this source's successful fetches for at least
+// cooldownMs. notified[id] is the last time the row was seen (the caller
+// refreshes it for every row still present), and prevSeenAt is when this
+// source last fetched successfully (0 if unknown, e.g. after a shell reload).
+// A row that's simply still present is never re-notified, and a failed fetch
+// or paused scheduler doesn't count as the row going away.
+function newNotifiable(rows, notified, prevSeenAt, cooldownMs) {
   var out = []
   for (var i = 0; i < rows.length; i++) {
-    var last = notified[rows[i].id] || 0
-    if (now - last >= cooldownMs) out.push(rows[i])
+    var last = notified[rows[i].id]
+    if (last === undefined || (prevSeenAt > 0 && prevSeenAt - last >= cooldownMs)) out.push(rows[i])
   }
   return out
 }
@@ -681,6 +1178,15 @@ function pruneNotified(notified, maxAgeMs) {
 
 function sourceOk(parsed) {
   return parsed ? parsed.ok === true : false
+}
+
+// Pill text for a source that has reported: a plain "ok" only when the data
+// is both fresh and complete.
+function sourceState(parsed) {
+  if (!sourceOk(parsed)) return "error"
+  if (parsed.stale === true) return "stale"
+  if (parsed.failed > 0) return "partial"
+  return "ok"
 }
 
 function sourceError(parsed) {

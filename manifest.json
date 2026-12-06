@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cyber.sentry",
   "name": "Cyber Sentry",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "author": "futuresi",
   "license": "MIT",
   "description": "Cybersecurity threat intelligence: which exploited-in-the-wild vulnerabilities affect the packages installed on this machine, with CISA KEV, CVE detail, EPSS exploit-probability scores, NVD recent CVEs, ExploitDB public exploits, NCSC-NL vendor advisories, and OSV.dev coverage for global pip/npm/cargo/go packages.",
@@ -68,7 +68,23 @@
       "digestIntervalDays": 7,
       "dndEnabled": false,
       "dndStart": "22:00",
-      "dndEnd": "07:00"
+      "dndEnd": "07:00",
+      "aurCheckEnabled": true,
+      "restartCheckEnabled": true,
+      "firmwareCheckEnabled": true,
+      "postureCheckEnabled": true,
+      "weaponEnabled": true,
+      "eolCheckEnabled": true,
+      "extCheckEnabled": true,
+      "pkgbuildCheckEnabled": true,
+      "integrityCheckEnabled": true,
+      "euvdEnabled": true,
+      "vulncheckToken": "",
+      "binauditEnabled": true,
+      "exposeCheckEnabled": true,
+      "notifyOnPrograms": true,
+      "binauditSkipPrivate": true,
+      "binauditPrivatePatterns": ""
     },
     "schema": [
       {
@@ -123,10 +139,46 @@
         "defaultValue": true
       },
       {
+        "key": "weaponEnabled",
+        "type": "boolean",
+        "label": "Check Metasploit and nuclei for ready-made exploits",
+        "defaultValue": true
+      },
+      {
+        "key": "euvdEnabled",
+        "type": "boolean",
+        "label": "Mark CVEs ENISA's EU Vulnerability Database lists as exploited",
+        "defaultValue": true
+      },
+      {
+        "key": "vulncheckToken",
+        "type": "string",
+        "label": "VulnCheck API token (optional, free account) for VulnCheck's exploited list",
+        "defaultValue": ""
+      },
+      {
         "key": "osvEnabled",
         "type": "boolean",
         "label": "Scan global pip/npm/cargo/go packages against OSV.dev",
         "defaultValue": true
+      },
+      {
+        "key": "binauditEnabled",
+        "type": "boolean",
+        "label": "Check Go and Rust programs for vulnerable built-in libraries",
+        "defaultValue": true
+      },
+      {
+        "key": "binauditSkipPrivate",
+        "type": "boolean",
+        "label": "Never send private Go module names to OSV.dev (GOPRIVATE, local names, private hosts)",
+        "defaultValue": true
+      },
+      {
+        "key": "binauditPrivatePatterns",
+        "type": "string",
+        "label": "Extra private Go modules, as GOPRIVATE-style globs (e.g. github.com/mycorp/*)",
+        "defaultValue": ""
       },
       {
         "key": "ghsaEnabled",
@@ -171,9 +223,15 @@
         "defaultValue": false
       },
       {
+        "key": "notifyOnPrograms",
+        "type": "boolean",
+        "label": "Notify when a Go/Rust program gets a new known vulnerability",
+        "defaultValue": true
+      },
+      {
         "key": "notifyCooldownMin",
         "type": "integer",
-        "label": "Minutes before an item is re-notified",
+        "label": "Minutes an item must be gone before it can re-notify",
         "min": 5,
         "max": 1440,
         "step": 5,
@@ -253,6 +311,60 @@
         "type": "string",
         "label": "Do-not-disturb end time (HH:MM)",
         "defaultValue": "07:00"
+      },
+      {
+        "key": "aurCheckEnabled",
+        "type": "boolean",
+        "label": "Check installed AUR packages against Arch's tampered-package list",
+        "defaultValue": true
+      },
+      {
+        "key": "restartCheckEnabled",
+        "type": "boolean",
+        "label": "List programs that need a restart after an update",
+        "defaultValue": true
+      },
+      {
+        "key": "firmwareCheckEnabled",
+        "type": "boolean",
+        "label": "Check for firmware updates (via fwupd)",
+        "defaultValue": true
+      },
+      {
+        "key": "postureCheckEnabled",
+        "type": "boolean",
+        "label": "Check this machine's setup (firewall, Secure Boot, encryption, autostart entries…)",
+        "defaultValue": true
+      },
+      {
+        "key": "eolCheckEnabled",
+        "type": "boolean",
+        "label": "Flag installed software that no longer gets security fixes (endoflife.date)",
+        "defaultValue": true
+      },
+      {
+        "key": "extCheckEnabled",
+        "type": "boolean",
+        "label": "Check editor and browser extensions for known malware and hidden code",
+        "defaultValue": true
+      },
+      {
+        "key": "pkgbuildCheckEnabled",
+        "type": "boolean",
+        "label": "Look for warning signs in AUR build and install scripts",
+        "defaultValue": true
+      },
+      {
+        "key": "integrityCheckEnabled",
+        "type": "boolean",
+        "label": "Show the weekly package file integrity result (set up with integrity-install)",
+        "defaultValue": true
+      },
+      {
+        "key": "exposeCheckEnabled",
+        "type": "boolean",
+        "label": "List services other machines can reach, with their sandbox score",
+        "defaultValue": true
       }
     ]
   }

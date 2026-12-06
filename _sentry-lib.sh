@@ -148,3 +148,34 @@ sentry_needs_refresh() {
   age=$((now - $("$SENTRY_BIN_STAT" -c %Y "$file" 2>/dev/null || echo 0)))
   (( age >= ttl ))
 }
+
+# How long saved data may stand in for a feed that can't be reached. Past
+# this, a fetch script reports an error instead of showing old data.
+readonly SENTRY_MAX_STALE="${SENTRY_MAX_STALE:-86400}"
+
+# After a failed refresh: true if cache file $1 is still recent enough to
+# show (the caller must mark its output stale), false if it must error out.
+sentry_stale_cache_usable() {
+  ! sentry_needs_refresh "$1" "$SENTRY_MAX_STALE"
+}
+
+# The time file $1 was last written, i.e. when its data was really fetched.
+sentry_file_time() {
+  "$SENTRY_BIN_DATE" -u -d "@$("$SENTRY_BIN_STAT" -c %Y "$1" 2>/dev/null || echo 0)" +%FT%TZ
+}
+
+# True only for XML that is plain UTF-8, declares nothing else, and has no
+# DOCTYPE or ENTITY. The encoding rule comes first: text in another encoding
+# (UTF-16, EBCDIC, UTF-7) can hide a DOCTYPE from a byte search while the
+# parser still obeys it.
+sentry_xml_is_plain() {
+  local file=$1 first
+  local decl="^<\?xml version=[\"']1\.0[\"']( encoding=[\"'][Uu][Tt][Ff]-8[\"'])?( standalone=[\"'](yes|no)[\"'])? ?\?>"
+  /usr/bin/iconv -f UTF-8 -t UTF-8 "$file" >/dev/null 2>&1 || return 1
+  # A NUL byte means a wide encoding; grep -P sees it where bash can't.
+  LC_ALL=C "$SENTRY_BIN_GREP" -qaP '\x00' "$file" && return 1
+  first=$("$SENTRY_BIN_HEAD" -c 200 "$file")
+  first=${first#$'\xef\xbb\xbf'}
+  [[ $first =~ $decl || $first =~ ^\<(rss|feed)[[:space:]\>] ]] || return 1
+  ! LC_ALL=C "$SENTRY_BIN_GREP" -qaiE '<!(DOCTYPE|ENTITY)' "$file"
+}
