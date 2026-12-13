@@ -78,6 +78,19 @@ Panel {
   // itself for them, and the badge below is kept inside the column.
   readonly property bool vertical: bar ? bar.vertical === true : false
 
+  // --- pop-out window --------------------------------------------------------
+  // The panel's content can move out of the bar popup into a normal window
+  // the compositor tiles and resizes. Content is moved, not copied, so the
+  // two never disagree. Each tab's list is listHeight tall: fixed in the
+  // popup, and in the window whatever height the window leaves for it.
+  readonly property string popoutGlyph: "󰏌"   // nf-md-open_in_new
+  readonly property string dockGlyph: "󱔓"     // nf-md-dock_top
+  property bool poppedOut: false
+  property Item dockedParent: null
+  readonly property real dockedListHeight: Style.space(340)
+  readonly property real minListHeight: Style.space(160)
+  property real listHeight: dockedListHeight
+
   // --- schema-driven settings ------------------------------------------------
   readonly property int refreshIntervalMs: Math.round(SentryModel.clamp(setting("refreshIntervalMin", 30), 10, 1440, 30)) * 60000
   readonly property string severityThreshold: String(setting("severityThreshold", "Medium"))
@@ -1379,8 +1392,67 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      // Opening the popup (bar click, IPC) while popped out docks the
+      // content back into it, so the popup is never empty.
+      if (poppedOut) poppedOut = false
       if (!initialized) refresh()
       refreshTimer.restart()
+    }
+  }
+
+  onPoppedOutChanged: {
+    if (poppedOut) {
+      if (!dockedParent) dockedParent = keyCatcher.parent
+      if (opened) close()
+      keyCatcher.parent = popoutContent
+      scheduleListHeight()
+      Qt.callLater(function() { if (root.poppedOut) keyCatcher.forceActiveFocus() })
+      if (!initialized) refresh()
+      refreshTimer.restart()
+    } else {
+      if (dockedParent) keyCatcher.parent = dockedParent
+      listHeight = dockedListHeight
+    }
+  }
+
+  // Window height minus everything in the panel that isn't the tab list.
+  // Only the active tab's view has height, so the rest of the column is
+  // column height minus listHeight. Run deferred: the column lays out late,
+  // and a second pass with the settled height changes nothing, so it stops.
+  function scheduleListHeight() { Qt.callLater(updateListHeight) }
+  function updateListHeight() {
+    if (!poppedOut) return
+    var chrome = column.implicitHeight - listHeight
+    var h = Math.max(minListHeight, Math.floor(scroll.height - chrome))
+    if (Math.abs(h - listHeight) >= 1) listHeight = h
+  }
+
+  Connections {
+    target: column
+    enabled: root.poppedOut
+    function onImplicitHeightChanged() { root.scheduleListHeight() }
+  }
+  onActiveTabChanged: scheduleListHeight()
+
+  FloatingWindow {
+    id: popoutWindow
+    visible: root.poppedOut
+    title: "Cyber Sentry"
+    color: Commons.Color.popups.background
+    implicitWidth: Math.round(Style.space(760) + 2 * Style.spacing.popupPadding)
+    implicitHeight: Math.round(Style.space(720))
+    minimumSize: Qt.size(Math.round(Style.space(480)), Math.round(Style.space(420)))
+
+    // Closed by the compositor (window close keybind): back to the bar.
+    onVisibleChanged: if (!visible && root.poppedOut) root.poppedOut = false
+
+    Item {
+      id: popoutContent
+      anchors.fill: parent
+      anchors.margins: Style.spacing.popupPadding
+      LayoutMirroring.enabled: Commons.I18n.rightToLeft
+      LayoutMirroring.childrenInherit: true
+      onHeightChanged: root.scheduleListHeight()
     }
   }
 
@@ -1787,7 +1859,7 @@ Panel {
       // instead of the letter "r". This is the documented escape hatch
       // (see PanelKeyCatcher.qml's own comment).
       blocked: searchField.activeFocus
-      onCloseRequested: root.close()
+      onCloseRequested: root.poppedOut ? (root.poppedOut = false) : root.close()
       onTabRequested: function(direction) {
         if (direction > 0) root.activeTab = Math.min(7, root.activeTab + 1)
         else root.activeTab = Math.max(0, root.activeTab - 1)
@@ -1805,6 +1877,7 @@ Panel {
         else if (key === "7") root.activeTab = 6
         else if (key === "8") root.activeTab = 7
         else if (key === "q" && root.cveDetailOpen) root.cveDetailOpen = false
+        else if (key === "o") root.poppedOut = !root.poppedOut
       }
 
       Flickable {
@@ -2044,7 +2117,7 @@ Panel {
             id: systemView
             width: parent.width
             visible: root.activeTab === 0
-            height: root.activeTab === 0 ? Style.space(340) : 0
+            height: root.activeTab === 0 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2167,7 +2240,7 @@ Panel {
             id: kevView
             width: parent.width
             visible: root.activeTab === 1
-            height: root.activeTab === 1 ? Style.space(340) : 0
+            height: root.activeTab === 1 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2225,7 +2298,7 @@ Panel {
             id: nvdView
             width: parent.width
             visible: root.activeTab === 2
-            height: root.activeTab === 2 ? Style.space(340) : 0
+            height: root.activeTab === 2 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2283,7 +2356,7 @@ Panel {
             id: alertsView
             width: parent.width
             visible: root.activeTab === 3
-            height: root.activeTab === 3 ? Style.space(340) : 0
+            height: root.activeTab === 3 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2338,7 +2411,7 @@ Panel {
           // --- Foreign tab (AUR + Flatpak) --------------------------------------
           Rectangle {
             id: aurView
-            readonly property real panelHeight: Style.space(340)
+            readonly property real panelHeight: root.listHeight
 
             width: parent.width
             visible: root.activeTab === 4
@@ -2392,7 +2465,7 @@ Panel {
             id: osvView
             width: parent.width
             visible: root.activeTab === 5
-            height: root.activeTab === 5 ? Style.space(340) : 0
+            height: root.activeTab === 5 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2472,7 +2545,7 @@ Panel {
             id: trivyView
             width: parent.width
             visible: root.activeTab === 6
-            height: root.activeTab === 6 ? Style.space(340) : 0
+            height: root.activeTab === 6 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2564,7 +2637,7 @@ Panel {
           // --- Host tab (posture-fetch: local setup checks) -------------------
           Rectangle {
             id: hostView
-            readonly property real panelHeight: Style.space(340)
+            readonly property real panelHeight: root.listHeight
             width: parent.width
             visible: root.activeTab === 7
             height: root.activeTab === 7 ? panelHeight : 0
@@ -2645,6 +2718,16 @@ Panel {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.refresh()
+            }
+
+            Button {
+              text: root.poppedOut ? root.dockGlyph : root.popoutGlyph
+              tooltipText: root.poppedOut ? "Back to the bar (O)" : "Open in a window (O)"
+              bordered: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.poppedOut = !root.poppedOut
             }
 
             Text {

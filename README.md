@@ -557,7 +557,16 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | `7` | Switch to Containers tab |
 | `8` | Switch to Host tab |
 | `q` | Close CVE detail overlay (if open) |
-| `Esc` | Close the panel |
+| `o` | Open the panel in a window, or put it back in the bar |
+| `Esc` | Close the panel (or the window) |
+
+### Pop-out window
+
+The button next to *Refresh* (or `o`) moves the panel out of the bar popup
+into a normal window, which your compositor tiles and resizes like any other.
+The tab lists grow to fill the window. Use the same button, `Esc`, or your
+close-window key to put it back; clicking the bar icon while the window is
+open brings the panel back into the bar popup.
 
 ## Notification state
 
