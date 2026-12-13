@@ -238,8 +238,22 @@ advisories have no severity, so it comes from the GitHub twin or the CVE's
 CVSS score. Results are cached for 6 hours, and what each file contains is
 cached until the file changes.
 
-These are upper bounds: a program may never call the vulnerable function
-(`govulncheck` can tell for Go programs you build yourself).
+Go programs built before Go 1.18 don't record their libraries in a form that
+can be read, so they can't be checked. Instead of being skipped silently,
+they are named in a note under the Dev tab list, along with how many
+private Go modules were held back.
+
+These are upper bounds: a library can be in a program without the vulnerable
+part of it being built in. For Go programs, Sentry uses
+[govulncheck](https://go.dev/doc/tutorial/govulncheck) when it's installed
+(`go install golang.org/x/vuln/cmd/govulncheck@latest`). Go leaves out code
+a program never uses, and govulncheck checks whether each advisory's
+vulnerable functions made it in. Advisories whose code isn't there are left
+out, and the note under the Dev tab list says how many. govulncheck downloads
+the public Go vulnerability database and fetches advisories by ID; it doesn't
+send your module names anywhere. When it can't read a program's Go version
+(for example a build stamped `go1.26.1-X:nodwarf5`), that program's standard
+library advisories are kept. Turn it off with *Use govulncheck*.
 
 ## Reachable services (Host tab)
 
@@ -524,6 +538,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Check Go and Rust programs | on | Toggle the built-in library check for Go/Rust programs |
 | Never send private Go module names | on | Leave private Go modules out of the OSV.dev check (see above) |
 | Extra private Go modules | (empty) | GOPRIVATE-style globs for modules to keep private |
+| Use govulncheck | on | When govulncheck is installed, leave out Go advisories whose code isn't built into the program |
 | List reachable services | on | Toggle the reachable-services list with sandbox scores |
 | Show package file integrity | on | Show the weekly integrity result (set up with `integrity-install`) |
 

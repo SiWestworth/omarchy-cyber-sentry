@@ -293,6 +293,28 @@ function newProgramFindings(parsed, notified, threshold) {
   return out
 }
 
+// A note for under the Dev tab list about programs that were not fully
+// checked: old Go programs whose library list can't be read, and private Go
+// modules that were not sent to OSV.dev. "" when there is nothing to say.
+function programNote(binParsed) {
+  if (!sourceOk(binParsed)) return ""
+  var parts = []
+  var unchecked = Array.isArray(binParsed.unchecked) ? binParsed.unchecked : []
+  if (unchecked.length > 0) {
+    var names = unchecked.map(function(p) { return String(p).split("/").pop() })
+    parts.push(unchecked.length + " Go program" + (unchecked.length === 1 ? " was" : "s were")
+      + " built before Go 1.18 and can't be checked (" + names.slice(0, 5).join(", ")
+      + (names.length > 5 ? ", +" + (names.length - 5) + " more" : "") + "): rebuild or update "
+      + (unchecked.length === 1 ? "it" : "them") + ".")
+  }
+  var gone = Number(binParsed.notInProgram) || 0
+  if (gone > 0) parts.push(gone + " Go advisor" + (gone === 1 ? "y was" : "ies were")
+    + " left out: govulncheck found the vulnerable code isn't built into the program.")
+  var skipped = Number(binParsed.skippedPrivate) || 0
+  if (skipped > 0) parts.push(skipped + " private Go module" + (skipped === 1 ? " was" : "s were") + " not sent to OSV.dev.")
+  return parts.join(" ")
+}
+
 // --- Host tab detail view ----------------------------------------------------
 // What a Host-tab row means and what to do about it, for the detail overlay
 // opened by clicking the row. Returns {title, text, command}: command is a
@@ -822,6 +844,9 @@ function extChecks(extParsed) {
     var k = EXT_KINDS[f.kind] || ["Extension", "warn"]
     return { id: "ext:" + f.kind + ":" + f.where + ":" + f.id + ":" + (f.version || ""),
       label: k[0] + ": " + f.id, status: k[1], kind: String(f.kind || ""), extId: String(f.id || ""), where: String(f.where || ""),
+      // Notified once per extension and finding, not per version: an update
+      // that is still flagged is not news.
+      notifyKey: "ext:" + f.kind + ":" + f.where + ":" + f.id,
       detail: f.where + (f.version ? " · " + f.version : "") + " — " + f.detail }
   })
   var parts = objectList(extParsed, "editors").concat(objectList(extParsed, "browsers"))
@@ -850,6 +875,9 @@ function pkgbuildChecks(parsed) {
   var rows = objectList(parsed, "findings").map(function(f) {
     return { id: "pkgbuild:" + f.package + ":" + f.kind + ":" + f.line, label: "AUR package " + f.package + " " + (PKGBUILD_KINDS[f.kind] || f.kind),
       package: String(f.package || ""), kind: String(f.kind || ""),
+      // Notified once per package and kind of warning: the line number moves
+      // whenever the script is edited around it.
+      notifyKey: "pkgbuild:" + f.package + ":" + f.kind,
       status: f.status === "warn" ? "warn" : "info",
       detail: f.file + ", line " + f.line + ": " + String(f.text || "").replace(/^\s+/, "") }
   })
