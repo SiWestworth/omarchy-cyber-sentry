@@ -429,6 +429,15 @@ model_test=$(node -e "
     {name:'node',source:'mise',version:'25.9.0',product:'nodejs',cycle:'25',eol:true,eolFrom:'2026-06-01',soon:false},
     {name:'electron43',source:'pacman',version:'43.8.9',product:'electron',cycle:'43',eol:false,eolFrom:'2027-01-05',soon:true}]});
   const eolEmpty = mod.eolChecks({ok:false}).length;
+  const progNote = mod.programNote({ok:true, unchecked:['~/go/bin/a','/opt/x/b'], skippedPrivate:2});
+  const progNoteGone = mod.programNote({ok:true, unchecked:[], skippedPrivate:0, notInProgram:19});
+  const progNoteEmpty = mod.programNote({ok:true, unchecked:[], skippedPrivate:0}) + mod.programNote({ok:false});
+  const pkgKeyA = mod.pkgbuildChecks({ok:true, packages:1, withBuildScript:1, findings:[{package:'p',file:'PKGBUILD',kind:'pipe-to-shell',status:'warn',line:4,text:'x'}]})
+    .filter(r => r.id.indexOf('pkgbuild:p:') === 0)[0];
+  const pkgKeyB = mod.pkgbuildChecks({ok:true, packages:1, withBuildScript:1, findings:[{package:'p',file:'PKGBUILD',kind:'pipe-to-shell',status:'warn',line:9,text:'x'}]})
+    .filter(r => r.id.indexOf('pkgbuild:p:') === 0)[0];
+  const extKey = v => mod.extChecks({ok:true, listOk:true, listSize:3, editors:[], browsers:[],
+    findings:[{kind:'sideloaded',where:'Brave',id:'abc',version:v,detail:'d'}]}).find(r => r.notifyKey).notifyKey;
   const eolGrouped = mod.eolChecks({ok:true, items:[
     {name:'node',source:'mise',version:'25.2.1',product:'nodejs',cycle:'25',eol:true,eolFrom:'2026-06-01',soon:false},
     {name:'node',source:'mise',version:'25.9.0',product:'nodejs',cycle:'25',eol:true,eolFrom:'2026-06-01',soon:false},
@@ -565,7 +574,8 @@ model_test=$(node -e "
     pkgRows: pkgRows, pkgClean: pkgClean,
     intNone: intNone, intChanged: intChanged, intClean: intClean, intStale: intStale,
     exNoFw: exNoFw, exFw: exFw, exNone: exNone, binRows: binRows,
-    eolGrouped: eolGrouped,
+    eolGrouped: eolGrouped, progNoteGone: progNoteGone, progNote: progNote, progNoteEmpty: progNoteEmpty,
+    pkgKeys: [pkgKeyA.notifyKey, pkgKeyB.notifyKey], extKeys: [extKey('1.0'), extKey('2.0')],
     hdKeys: hdKeys, hdFirewallOff: hdFirewallOff, hdOk: hdOk, hdPersist: hdPersist, hdInt: hdInt, hdExt: hdExt, hdSvc: hdSvc, hdApp: hdApp,
     progFirst: progFirst, progAgain: progAgain, progNew: progNew,
     exEvidence: exEvidence, exRisk: exRisk,
@@ -604,7 +614,14 @@ if [[ -n $model_test ]]; then
     jq -e '[.eolGrouped[] | select(.label == "Ending soon: Electron 44")] | length == 1 and (.[0].detail | test("electron44 44.11.2"))' <<<"$model_test"
   t "SentryModel.eolChecks: the row id names the release line, so patch updates are not new" \
     jq -e '.eolGrouped[0].id == "eol:mise:nodejs:25"' <<<"$model_test"
-  t "SentryModel.extChecks: malicious is bad, sideloaded is a warning, summary first" \
+  t "SentryModel.programNote: names old Go programs and counts private modules" \
+    jq -e '.progNote | test("2 Go programs were built before Go 1.18") and test("\\(a, b\\)") and test("2 private Go modules")' <<<"$model_test"
+  t "SentryModel.programNote: says how many advisories govulncheck left out" jq -e '.progNoteGone | test("19 Go advisories were left out")' <<<"$model_test"
+  t "SentryModel.programNote: nothing to say gives no note" jq -e '.progNoteEmpty == ""' <<<"$model_test"
+  t "SentryModel: an AUR warning moving to another line is not a new notification" \
+    jq -e '.pkgKeys[0] == .pkgKeys[1] and .pkgKeys[0] == "pkgbuild:p:pipe-to-shell"' <<<"$model_test"
+  t "SentryModel: an extension update that is still flagged is not a new notification" \
+    jq -e '.extKeys[0] == .extKeys[1] and (.extKeys[0] | test("1.0") | not)' <<<"$model_test"
     jq -e '.extRowsT | length == 3 and .[0].id == "ext:summary" and .[1].status == "bad" and .[2].status == "warn"' <<<"$model_test"
   t "SentryModel.extChecks: a clean scan shows one ok row saying what was checked" \
     jq -e '.extClean | length == 1 and .[0].status == "ok" and (.[0].detail | test("3 VS Code")) and (.[0].detail | test("280"))' <<<"$model_test"
@@ -1311,6 +1328,10 @@ node -e 'process.stdout.write(require("zlib").deflateSync(JSON.stringify({packag
 # A Rust program with only panic-message paths.
 printf 'xx/root/.cargo/registry/src/index.crates.io-6f17d22bba15001f/time-0.1.40/src/lib.rs\0' >"$envb/parts/panic"
 objcopy --add-section .go.buildinfo="$envb/parts/go" --add-section .pad="$envb/parts/pad" /usr/bin/true "$B/gotool"
+# Go 1.13-1.17: build information holds pointers, not text. Before 1.13: none at all.
+{ printf '\xff Go buildinf:\x08\x00'; head -c 32 /dev/zero; } >"$envb/parts/oldgo"
+objcopy --add-section .go.buildinfo="$envb/parts/oldgo" --add-section .pad="$envb/parts/pad" /usr/bin/true "$B/oldgo"
+objcopy --add-section .gopclntab="$envb/parts/pad" /usr/bin/true "$B/ancientgo"
 objcopy --add-section .dep-v0="$envb/parts/dep" --add-section .pad="$envb/parts/pad" /usr/bin/true "$B/rusttool"
 objcopy --add-section .rodata.x="$envb/parts/panic" --add-section .pad="$envb/parts/pad" /usr/bin/true "$B/rustpanic"
 { echo '#!/bin/sh'; head -c 270000 /dev/zero | tr '\0' '#'; } >"$B/script"; ln -s /usr/bin/true "$B/link"
@@ -1343,6 +1364,8 @@ t "binaudit-fetch: GOPRIVATE from ~/.config/go/env keeps a module from being sen
 t "binaudit-fetch: a local module name (no dot) is never sent" bash -c "! grep -q 'mylocal/helper' '$envb/body.log'"
 t "binaudit-fetch: the plugin's own private patterns keep a module from being sent" bash -c "! grep -q 'acme/internal-lib' '$envb/body.log' && grep -q 'acme2/public' '$envb/body.log'"
 t "binaudit-fetch: skipped private modules are counted" jq -e '.skippedPrivate == 3' <<<"$bj"
+t "binaudit-fetch: Go programs too old to read are listed, not silently dropped" \
+  jq -e '(.unchecked | sort) == ["~/.local/bin/ancientgo", "~/.local/bin/oldgo"] and ([.findings[].program] | index("oldgo") | not)' <<<"$bj"
 : >"$envb/body.log"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
@@ -1356,7 +1379,28 @@ t "binaudit-fetch: cargo-auditable dependency lists are read" jq -e '.language =
 t "binaudit-fetch: unmaintained-crate notices are dropped" jq -e '.vulnCount == 1 and ([.libraries[].name] | index("chrono") == null)' <<<"$(prog rusttool)"
 t "binaudit-fetch: crates are found in Rust panic paths" jq -e '.libraries[0].name == "time" and .libraries[0].version == "0.1.40"' <<<"$(prog rustpanic)"
 t "binaudit-fetch: a CVSS 3 vector gives the severity (5.1 = MEDIUM)" jq -e '.severity == "MEDIUM"' <<<"$(prog rustpanic)"
-t "binaudit-fetch: what each file contains is cached" bash -c "grep -q 'gotool.*\"lang\":\"Go\"' '$envb/st/cyber-sentry-binaries.tsv' && grep -q 'script.*\"lang\":\"none\"' '$envb/st/cyber-sentry-binaries.tsv'"
+t "binaudit-fetch: what each file contains is cached" bash -c "grep -q 'gotool.*\"lang\":\"Go\"' '$envb/st/cyber-sentry-binaries-v2.tsv' && grep -q 'script.*\"lang\":\"none\"' '$envb/st/cyber-sentry-binaries-v2.tsv'"
+# govulncheck (faked): the x/net advisory's code is not in gotool, the stdlib one is.
+gv() { # go_version found-ids...
+  local v=$1; shift
+  printf '#!/bin/sh\necho %s\n' "'{\"SBOM\":{\"go_version\":\"$v\",\"modules\":[{\"path\":\"golang.org/x/net\",\"version\":\"v0.20.0\"}]}}'" >"$envb/gvc"
+  for id; do printf 'echo %s\n' "'{\"finding\":{\"osv\":\"$id\",\"trace\":[{\"module\":\"stdlib\",\"function\":\"F\"}]}}'" >>"$envb/gvc"; done
+  chmod +x "$envb/gvc"; rm -f "$envb/rt/omarchy-cyber-sentry/govulncheck.json"
+}
+gv go1.22.0 GO-2024-0001
+bjg=$(SENTRY_TEST_GOVULNCHECK="$envb/gvc" run_bin)
+t "binaudit-fetch: govulncheck leaves out an advisory whose code is not built in (and its GHSA twin)" \
+  jq -e '.notInProgram == 1 and ([.findings[] | select(.program == "gotool")][0] | .vulnCount == 1 and .ids == ["GO-2024-0001"])' <<<"$bjg"
+t "binaudit-fetch: Rust programs are not touched by govulncheck" jq -e '[.findings[].program] | index("rusttool") != null' <<<"$bjg"
+gv go1.22.0-X:nodwarf5
+bjg=$(SENTRY_TEST_GOVULNCHECK="$envb/gvc" run_bin)
+t "binaudit-fetch: an unreadable Go version keeps the standard library advisories" \
+  jq -e '[.findings[] | select(.program == "gotool")][0] | .ids == ["GO-2024-0001"]' <<<"$bjg"
+bjg=$(SENTRY_GOVULNCHECK=0 SENTRY_TEST_GOVULNCHECK="$envb/gvc" run_bin)
+t "binaudit-fetch: govulncheck can be switched off" jq -e '.notInProgram == 0 and ([.findings[] | select(.program == "gotool")][0].vulnCount == 2)' <<<"$bjg"
+printf '#!/bin/sh\nexit 3\n' >"$envb/gvc"; rm -f "$envb/rt/omarchy-cyber-sentry/govulncheck.json"
+bjg=$(SENTRY_TEST_GOVULNCHECK="$envb/gvc" run_bin)
+t "binaudit-fetch: a failed govulncheck run leaves out nothing" jq -e '.ok == true and .notInProgram == 0 and ([.findings[] | select(.program == "gotool")][0].vulnCount == 2)' <<<"$bjg"
 envb2=$(new_env); mkdir -p "$envb2/rt"; chmod 700 "$envb2/rt"; printf '#!/bin/sh\nexit 1\n' >"$envb2/down"; chmod +x "$envb2/down"
 bj2=$(XDG_RUNTIME_DIR="$envb2/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb2" SENTRY_TEST_BIN_DIRS="$B" SENTRY_TEST_OSV_RESPONDER="$envb2/down" ./binaudit-fetch 2>/dev/null)
 t "binaudit-fetch: OSV.dev unreachable with nothing saved is an error" jq -e '.ok == false and (.error | test("unreachable"))' <<<"$bj2"
@@ -1794,7 +1838,7 @@ echo
 echo "== manifest.json =="
 
 t "manifest.json is valid JSON" \
-  jq -e '.schemaVersion == 1 and .version == "2.7.0"' "$ROOT/manifest.json"
+  jq -e '.schemaVersion == 1 and .version == "2.8.0"' "$ROOT/manifest.json"
 t "manifest.json has all new settings" \
   jq -e '(.barWidget.defaults.nvdEnabled != null) and (.barWidget.defaults.alertsEnabled != null) and (.barWidget.defaults.epssEnabled != null) and (.barWidget.defaults.exploitdbEnabled != null) and (.barWidget.defaults.showKevBadge != null) and (.barWidget.defaults.kevRecentDays != null) and (.barWidget.defaults.kevAffectsMeOnly != null) and (.barWidget.defaults.osvEnabled != null) and (.barWidget.defaults.ghsaEnabled != null) and (.barWidget.defaults.needrestartEnabled != null) and (.barWidget.defaults.trivyEnabled != null)' "$ROOT/manifest.json"
 t "manifest.json has the trend/watchlist/digest/dnd settings" \

@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "SentryModel.js" as SentryModel
 
@@ -67,12 +68,28 @@ Panel {
   readonly property int historyMaxPoints: 200
   readonly property int historyMinIntervalMs: 5 * 60000
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color accentColor: Color.accent
-  readonly property color mutedColor: Color.muted
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accentColor: Commons.Color.accent
+  readonly property color mutedColor: Commons.Color.muted
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  // Left/right bars are a narrow column (bar.barSize wide): BarIconButton sizes
+  // itself for them, and the badge below is kept inside the column.
+  readonly property bool vertical: bar ? bar.vertical === true : false
+
+  // --- pop-out window --------------------------------------------------------
+  // The panel's content can move out of the bar popup into a normal window
+  // the compositor tiles and resizes. Content is moved, not copied, so the
+  // two never disagree. Each tab's list is listHeight tall: fixed in the
+  // popup, and in the window whatever height the window leaves for it.
+  readonly property string popoutGlyph: "󰏌"   // nf-md-open_in_new
+  readonly property string dockGlyph: "󱔓"     // nf-md-dock_top
+  property bool poppedOut: false
+  property Item dockedParent: null
+  readonly property real dockedListHeight: Style.space(340)
+  readonly property real minListHeight: Style.space(160)
+  property real listHeight: dockedListHeight
 
   // --- schema-driven settings ------------------------------------------------
   readonly property int refreshIntervalMs: Math.round(SentryModel.clamp(setting("refreshIntervalMin", 30), 10, 1440, 30)) * 60000
@@ -98,6 +115,7 @@ Panel {
   readonly property bool integrityCheckEnabled: setting("integrityCheckEnabled", true)
   readonly property bool binauditEnabled: setting("binauditEnabled", true)
   readonly property bool binauditSkipPrivate: setting("binauditSkipPrivate", true)
+  readonly property bool binauditGovulncheck: setting("binauditGovulncheck", true)
   readonly property string binauditPrivatePatterns: String(setting("binauditPrivatePatterns", "") || "").trim()
   readonly property bool exposeCheckEnabled: setting("exposeCheckEnabled", true)
   readonly property bool euvdEnabled: setting("euvdEnabled", true)
@@ -1015,8 +1033,8 @@ Panel {
     pkgbuildParsed = parseResult("pkgbuild", exitCode, out)
     if (!stateLoaded) return
     var warned = pkgbuildRows.filter(function(r) { return r.status === "warn" })
-    var fresh = warned.filter(function(r) { return notified[r.id] === undefined })
-    if (stampPresent(warned.map(function(r) { return r.id })) > 0) saveNotifyState()
+    var fresh = warned.filter(function(r) { return notified[r.notifyKey || r.id] === undefined })
+    if (stampPresent(warned.map(function(r) { return r.notifyKey || r.id })) > 0) saveNotifyState()
     if (fresh.length === 0) return
     sendNotification("AUR package to check", fresh.map(function(r) { return r.label }).join("\n"), true)
   }
@@ -1027,8 +1045,8 @@ Panel {
     // Once per finding, remembered across restarts; malware is urgent.
     if (!stateLoaded) return
     var flagged = extRows.filter(function(r) { return r.id !== "ext:summary" && (r.status === "bad" || r.status === "warn") })
-    var fresh = flagged.filter(function(r) { return notified[r.id] === undefined })
-    if (stampPresent(flagged.map(function(r) { return r.id })) > 0) saveNotifyState()
+    var fresh = flagged.filter(function(r) { return notified[r.notifyKey || r.id] === undefined })
+    if (stampPresent(flagged.map(function(r) { return r.notifyKey || r.id })) > 0) saveNotifyState()
     if (fresh.length === 0) return
     sendNotification(fresh.some(function(r) { return r.status === "bad" }) ? "Malicious extension found" : "Extension to check",
       fresh.map(function(r) { return r.label }).join("\n"), fresh.some(function(r) { return r.status === "bad" }))
@@ -1374,8 +1392,67 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      // Opening the popup (bar click, IPC) while popped out docks the
+      // content back into it, so the popup is never empty.
+      if (poppedOut) poppedOut = false
       if (!initialized) refresh()
       refreshTimer.restart()
+    }
+  }
+
+  onPoppedOutChanged: {
+    if (poppedOut) {
+      if (!dockedParent) dockedParent = keyCatcher.parent
+      if (opened) close()
+      keyCatcher.parent = popoutContent
+      scheduleListHeight()
+      Qt.callLater(function() { if (root.poppedOut) keyCatcher.forceActiveFocus() })
+      if (!initialized) refresh()
+      refreshTimer.restart()
+    } else {
+      if (dockedParent) keyCatcher.parent = dockedParent
+      listHeight = dockedListHeight
+    }
+  }
+
+  // Window height minus everything in the panel that isn't the tab list.
+  // Only the active tab's view has height, so the rest of the column is
+  // column height minus listHeight. Run deferred: the column lays out late,
+  // and a second pass with the settled height changes nothing, so it stops.
+  function scheduleListHeight() { Qt.callLater(updateListHeight) }
+  function updateListHeight() {
+    if (!poppedOut) return
+    var chrome = column.implicitHeight - listHeight
+    var h = Math.max(minListHeight, Math.floor(scroll.height - chrome))
+    if (Math.abs(h - listHeight) >= 1) listHeight = h
+  }
+
+  Connections {
+    target: column
+    enabled: root.poppedOut
+    function onImplicitHeightChanged() { root.scheduleListHeight() }
+  }
+  onActiveTabChanged: scheduleListHeight()
+
+  FloatingWindow {
+    id: popoutWindow
+    visible: root.poppedOut
+    title: "Cyber Sentry"
+    color: Commons.Color.popups.background
+    implicitWidth: Math.round(Style.space(760) + 2 * Style.spacing.popupPadding)
+    implicitHeight: Math.round(Style.space(720))
+    minimumSize: Qt.size(Math.round(Style.space(480)), Math.round(Style.space(420)))
+
+    // Closed by the compositor (window close keybind): back to the bar.
+    onVisibleChanged: if (!visible && root.poppedOut) root.poppedOut = false
+
+    Item {
+      id: popoutContent
+      anchors.fill: parent
+      anchors.margins: Style.spacing.popupPadding
+      LayoutMirroring.enabled: Commons.I18n.rightToLeft
+      LayoutMirroring.childrenInherit: true
+      onHeightChanged: root.scheduleListHeight()
     }
   }
 
@@ -1612,6 +1689,7 @@ Panel {
     running: false
     command: []
     environment: ({ SENTRY_SKIP_PRIVATE: root.binauditSkipPrivate ? "1" : "0",
+      SENTRY_GOVULNCHECK: root.binauditGovulncheck ? "1" : "0",
                     SENTRY_PRIVATE_PATTERNS: root.binauditPrivatePatterns })
     stdout: StdioCollector { id: binStdout; waitForEnd: true }
     onExited: function(exitCode) { root.applyBinaries(exitCode, binStdout.text) }
@@ -1732,21 +1810,24 @@ Panel {
       visible: root.badgeVisible || root.unknownState
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.verticalCenter: parent.verticalCenter
-      anchors.horizontalCenterOffset: button.opticalSize / 2 - Style.space(1)
+      // On a vertical bar a wide count ("99?") would cross the bar's edge.
+      anchors.horizontalCenterOffset: root.vertical
+        ? Math.max(0, Math.min(button.opticalSize / 2 - Style.space(1), (button.width - width) / 2))
+        : button.opticalSize / 2 - Style.space(1)
       anchors.verticalCenterOffset: -(button.opticalSize / 2 - Style.space(2))
       height: badgeLabel.implicitHeight + Style.spaceReal(1)
       width: Math.max(height, badgeLabel.implicitWidth + Style.spaceReal(3))
       radius: height / 2
       color: root.badgeVisible ? root.urgent : root.mutedColor
       border.width: 1
-      border.color: Color.bar.background
+      border.color: Commons.Color.bar.background
 
       Text {
         textFormat: Text.PlainText
         id: badgeLabel
         anchors.centerIn: parent
         text: (root.badgeVisible ? String(root.totalBadge) : "") + (root.unknownState ? "?" : "")
-        color: Color.background
+        color: Commons.Color.background
         font.family: root.fontFamily
         font.pixelSize: Math.max(7, Math.round(Style.font.caption * 0.78))
         font.bold: true
@@ -1778,7 +1859,7 @@ Panel {
       // instead of the letter "r". This is the documented escape hatch
       // (see PanelKeyCatcher.qml's own comment).
       blocked: searchField.activeFocus
-      onCloseRequested: root.close()
+      onCloseRequested: root.poppedOut ? (root.poppedOut = false) : root.close()
       onTabRequested: function(direction) {
         if (direction > 0) root.activeTab = Math.min(7, root.activeTab + 1)
         else root.activeTab = Math.max(0, root.activeTab - 1)
@@ -1796,6 +1877,7 @@ Panel {
         else if (key === "7") root.activeTab = 6
         else if (key === "8") root.activeTab = 7
         else if (key === "q" && root.cveDetailOpen) root.cveDetailOpen = false
+        else if (key === "o") root.poppedOut = !root.poppedOut
       }
 
       Flickable {
@@ -2035,7 +2117,7 @@ Panel {
             id: systemView
             width: parent.width
             visible: root.activeTab === 0
-            height: root.activeTab === 0 ? Style.space(340) : 0
+            height: root.activeTab === 0 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2158,7 +2240,7 @@ Panel {
             id: kevView
             width: parent.width
             visible: root.activeTab === 1
-            height: root.activeTab === 1 ? Style.space(340) : 0
+            height: root.activeTab === 1 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2216,7 +2298,7 @@ Panel {
             id: nvdView
             width: parent.width
             visible: root.activeTab === 2
-            height: root.activeTab === 2 ? Style.space(340) : 0
+            height: root.activeTab === 2 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2274,7 +2356,7 @@ Panel {
             id: alertsView
             width: parent.width
             visible: root.activeTab === 3
-            height: root.activeTab === 3 ? Style.space(340) : 0
+            height: root.activeTab === 3 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2329,7 +2411,7 @@ Panel {
           // --- Foreign tab (AUR + Flatpak) --------------------------------------
           Rectangle {
             id: aurView
-            readonly property real panelHeight: Style.space(340)
+            readonly property real panelHeight: root.listHeight
 
             width: parent.width
             visible: root.activeTab === 4
@@ -2383,7 +2465,7 @@ Panel {
             id: osvView
             width: parent.width
             visible: root.activeTab === 5
-            height: root.activeTab === 5 ? Style.space(340) : 0
+            height: root.activeTab === 5 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2398,6 +2480,21 @@ Panel {
               delegate: OsvRowDelegate {
                 width: osvList.width
                 onSelected: root.openCveDetail(modelData)
+              }
+
+              // Programs that were not fully checked (old Go, private modules).
+              footer: Text {
+                textFormat: Text.PlainText
+                readonly property string note: root.binauditEnabled ? SentryModel.programNote(root.binParsed) : ""
+                visible: note !== ""
+                width: osvList.width
+                height: visible ? implicitHeight + Style.space(8) : 0
+                topPadding: Style.space(6)
+                wrapMode: Text.Wrap
+                text: note
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
               }
             }
 
@@ -2448,7 +2545,7 @@ Panel {
             id: trivyView
             width: parent.width
             visible: root.activeTab === 6
-            height: root.activeTab === 6 ? Style.space(340) : 0
+            height: root.activeTab === 6 ? root.listHeight : 0
             radius: Style.space(6)
             color: "transparent"
 
@@ -2540,7 +2637,7 @@ Panel {
           // --- Host tab (posture-fetch: local setup checks) -------------------
           Rectangle {
             id: hostView
-            readonly property real panelHeight: Style.space(340)
+            readonly property real panelHeight: root.listHeight
             width: parent.width
             visible: root.activeTab === 7
             height: root.activeTab === 7 ? panelHeight : 0
@@ -2623,6 +2720,16 @@ Panel {
               onClicked: root.refresh()
             }
 
+            Button {
+              text: root.poppedOut ? root.dockGlyph : root.popoutGlyph
+              tooltipText: root.poppedOut ? "Back to the bar (O)" : "Open in a window (O)"
+              bordered: true
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.poppedOut = !root.poppedOut
+            }
+
             Text {
               textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
@@ -2668,7 +2775,7 @@ Panel {
         anchors.fill: parent
         visible: root.cveDetailOpen
         radius: Style.space(8)
-        color: Color.popups.background
+        color: Commons.Color.popups.background
 
         Column {
           anchors.fill: parent

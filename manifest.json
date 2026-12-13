@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cyber.sentry",
   "name": "Cyber Sentry",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "author": "futuresi",
   "license": "MIT",
   "description": "Cybersecurity threat intelligence: which exploited-in-the-wild vulnerabilities affect the packages installed on this machine, with CISA KEV, CVE detail, EPSS exploit-probability scores, NVD recent CVEs, ExploitDB public exploits, NCSC-NL vendor advisories, and OSV.dev coverage for global pip/npm/cargo/go packages.",
@@ -84,6 +84,7 @@
       "exposeCheckEnabled": true,
       "notifyOnPrograms": true,
       "binauditSkipPrivate": true,
+      "binauditGovulncheck": true,
       "binauditPrivatePatterns": ""
     },
     "schema": [
@@ -172,6 +173,12 @@
         "key": "binauditSkipPrivate",
         "type": "boolean",
         "label": "Never send private Go module names to OSV.dev (GOPRIVATE, local names, private hosts)",
+        "defaultValue": true
+      },
+      {
+        "key": "binauditGovulncheck",
+        "type": "boolean",
+        "label": "Use govulncheck (when installed) to leave out Go advisories whose code isn't built into the program",
         "defaultValue": true
       },
       {

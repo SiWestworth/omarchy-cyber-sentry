@@ -4,6 +4,21 @@ A [Quickshell](https://quickshell.outfoxxed.me/) / [Omarchy](https://omarchy.org
 
 It correlates live security data against the packages actually installed on this machine (`pacman -Q`) and shows you what matters — not noise.
 
+## What's new in 2.8.0
+
+- **Pop-out window:** the button next to *Refresh* (or `o`) opens the panel in
+  a normal window you can resize, and the tab lists grow to fill it. See
+  [Pop-out window](#pop-out-window).
+- **Works on Omarchy 4.6 (Qt 6.12)**, and on left/right (vertical) bars: the
+  badge stays inside the bar.
+- **Fewer false alarms for Go programs:** when
+  [govulncheck](https://go.dev/doc/tutorial/govulncheck) is installed, Go
+  advisories whose vulnerable code isn't built into the program are left out.
+- **Old Go programs are named, not skipped:** programs built before Go 1.18
+  can't be checked, and a note under the Dev tab list now says which ones.
+- **Quieter notifications:** an editor extension or AUR build script that is
+  still flagged after an update doesn't notify you again.
+
 ## Screenshots
 
 <p align="center">
@@ -238,8 +253,22 @@ advisories have no severity, so it comes from the GitHub twin or the CVE's
 CVSS score. Results are cached for 6 hours, and what each file contains is
 cached until the file changes.
 
-These are upper bounds: a program may never call the vulnerable function
-(`govulncheck` can tell for Go programs you build yourself).
+Go programs built before Go 1.18 don't record their libraries in a form that
+can be read, so they can't be checked. Instead of being skipped silently,
+they are named in a note under the Dev tab list, along with how many
+private Go modules were held back.
+
+These are upper bounds: a library can be in a program without the vulnerable
+part of it being built in. For Go programs, Sentry uses
+[govulncheck](https://go.dev/doc/tutorial/govulncheck) when it's installed
+(`go install golang.org/x/vuln/cmd/govulncheck@latest`). Go leaves out code
+a program never uses, and govulncheck checks whether each advisory's
+vulnerable functions made it in. Advisories whose code isn't there are left
+out, and the note under the Dev tab list says how many. govulncheck downloads
+the public Go vulnerability database and fetches advisories by ID; it doesn't
+send your module names anywhere. When it can't read a program's Go version
+(for example a build stamped `go1.26.1-X:nodwarf5`), that program's standard
+library advisories are kept. Turn it off with *Use govulncheck*.
 
 ## Reachable services (Host tab)
 
@@ -524,6 +553,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Check Go and Rust programs | on | Toggle the built-in library check for Go/Rust programs |
 | Never send private Go module names | on | Leave private Go modules out of the OSV.dev check (see above) |
 | Extra private Go modules | (empty) | GOPRIVATE-style globs for modules to keep private |
+| Use govulncheck | on | When govulncheck is installed, leave out Go advisories whose code isn't built into the program |
 | List reachable services | on | Toggle the reachable-services list with sandbox scores |
 | Show package file integrity | on | Show the weekly integrity result (set up with `integrity-install`) |
 
@@ -542,7 +572,16 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | `7` | Switch to Containers tab |
 | `8` | Switch to Host tab |
 | `q` | Close CVE detail overlay (if open) |
-| `Esc` | Close the panel |
+| `o` | Open the panel in a window, or put it back in the bar |
+| `Esc` | Close the panel (or the window) |
+
+### Pop-out window
+
+The button next to *Refresh* (or `o`) moves the panel out of the bar popup
+into a normal window, which your compositor tiles and resizes like any other.
+The tab lists grow to fill the window. Use the same button, `Esc`, or your
+close-window key to put it back; clicking the bar icon while the window is
+open brings the panel back into the bar popup.
 
 ## Notification state
 
@@ -558,6 +597,8 @@ Notification history is persisted at `~/.local/state/omarchy/settings/cyber-sent
   independently optional; the Dev tab just scans whichever are present
 - Optional, for the Foreign tab: `flatpak` — skipped gracefully if absent
 - Optional, for the Containers tab: [`trivy`](https://github.com/aquasecurity/trivy) plus Docker or Podman — skipped gracefully if either is absent
+- Optional, for the Dev tab: [`govulncheck`](https://go.dev/doc/tutorial/govulncheck) — leaves out Go advisories whose code isn't built into the program
+- Omarchy with Qt 6.12 or later (Omarchy 4.6) is supported; the bar can be horizontal or vertical
 
 ## Testing
 
