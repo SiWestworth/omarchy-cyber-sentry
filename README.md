@@ -6,7 +6,7 @@ It correlates live security data against the packages actually installed on this
 
 ## What's new in 2.8.0
 
-- **Pop-out window:** the button next to *Refresh* (or `o`) opens the panel in
+- **Pop-out window:** the window button in the panel header, next to the pause switch (or `o`), opens the panel in
   a normal window you can resize, and the tab lists grow to fill it. See
   [Pop-out window](#pop-out-window).
 - **Works on Omarchy 4.6 (Qt 6.12)**, and on left/right (vertical) bars: the
@@ -577,7 +577,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 
 ### Pop-out window
 
-The button next to *Refresh* (or `o`) moves the panel out of the bar popup
+The window button in the panel header, next to the pause switch (or `o`), moves the panel out of the bar popup
 into a normal window, which your compositor tiles and resizes like any other.
 The tab lists grow to fill the window. Use the same button, `Esc`, or your
 close-window key to put it back; clicking the bar icon while the window is

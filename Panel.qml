@@ -1912,16 +1912,34 @@ Panel {
               }
             }
             trailingControl: Component {
-              ToggleSwitch {
-                id: pauseSwitch
-                checked: root.paused
-                foreground: root.foreground
-                accent: root.urgent
-                onToggled: root.saveConfig({ paused: !root.paused })
-                PanelToolTip {
-                  visible: pauseSwitch.containsMouse
-                  text: root.paused ? "Resume sentry" : "Pause sentry"
+              Row {
+                spacing: Style.space(8)
+
+                // In the header so it is always in view: the footer is
+                // below the fold once the popup reaches its height cap.
+                Button {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.poppedOut ? root.dockGlyph : root.popoutGlyph
+                  tooltipText: root.poppedOut ? "Back to the bar (O)" : "Open in a window (O)"
+                  bordered: true
+                  foreground: root.foreground
                   fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  onClicked: root.poppedOut = !root.poppedOut
+                }
+
+                ToggleSwitch {
+                  id: pauseSwitch
+                  anchors.verticalCenter: parent.verticalCenter
+                  checked: root.paused
+                  foreground: root.foreground
+                  accent: root.urgent
+                  onToggled: root.saveConfig({ paused: !root.paused })
+                  PanelToolTip {
+                    visible: pauseSwitch.containsMouse
+                    text: root.paused ? "Resume sentry" : "Pause sentry"
+                    fontFamily: root.fontFamily
+                  }
                 }
               }
             }
@@ -2718,16 +2736,6 @@ Panel {
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.refresh()
-            }
-
-            Button {
-              text: root.poppedOut ? root.dockGlyph : root.popoutGlyph
-              tooltipText: root.poppedOut ? "Back to the bar (O)" : "Open in a window (O)"
-              bordered: true
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              onClicked: root.poppedOut = !root.poppedOut
             }
 
             Text {
