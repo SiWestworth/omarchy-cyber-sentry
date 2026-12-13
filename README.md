@@ -4,6 +4,21 @@ A [Quickshell](https://quickshell.outfoxxed.me/) / [Omarchy](https://omarchy.org
 
 It correlates live security data against the packages actually installed on this machine (`pacman -Q`) and shows you what matters — not noise.
 
+## What's new in 2.8.0
+
+- **Pop-out window:** the button next to *Refresh* (or `o`) opens the panel in
+  a normal window you can resize, and the tab lists grow to fill it. See
+  [Pop-out window](#pop-out-window).
+- **Works on Omarchy 4.6 (Qt 6.12)**, and on left/right (vertical) bars: the
+  badge stays inside the bar.
+- **Fewer false alarms for Go programs:** when
+  [govulncheck](https://go.dev/doc/tutorial/govulncheck) is installed, Go
+  advisories whose vulnerable code isn't built into the program are left out.
+- **Old Go programs are named, not skipped:** programs built before Go 1.18
+  can't be checked, and a note under the Dev tab list now says which ones.
+- **Quieter notifications:** an editor extension or AUR build script that is
+  still flagged after an update doesn't notify you again.
+
 ## Screenshots
 
 <p align="center">
@@ -582,6 +597,8 @@ Notification history is persisted at `~/.local/state/omarchy/settings/cyber-sent
   independently optional; the Dev tab just scans whichever are present
 - Optional, for the Foreign tab: `flatpak` — skipped gracefully if absent
 - Optional, for the Containers tab: [`trivy`](https://github.com/aquasecurity/trivy) plus Docker or Podman — skipped gracefully if either is absent
+- Optional, for the Dev tab: [`govulncheck`](https://go.dev/doc/tutorial/govulncheck) — leaves out Go advisories whose code isn't built into the program
+- Omarchy with Qt 6.12 or later (Omarchy 4.6) is supported; the bar can be horizontal or vertical
 
 ## Testing
 
