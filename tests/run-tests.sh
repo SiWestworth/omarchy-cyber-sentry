@@ -205,6 +205,7 @@ model_test=$(node -e "
       try { const r = mod.buildRows(...a); mod.installMerge(r, {sudo:'1'}); mod.fixArgs(r); mod.sortBySeverity(r); mod.affectedCount(b, 'Low'); r.forEach(x => { mod.riskScore(x); mod.notificationText(x); }); } catch (e) { crashes++; }
     }
   }
+  const notifyOut = ['--exec', '-u', '--image=x', '-50% off', 'ok', '<b>-x', null].map(x => mod.notifyText(x, 500));
   const safeOut = mod.safeText('<img src=\"x\">A & B') + '|' + mod.safeText(null) + '|' + mod.safeText('abcdef', 3);
   const states = [{ok:false},{ok:true,stale:true},{ok:true,failed:1},{ok:true}].map(mod.sourceState).join(',');
 
@@ -595,7 +596,7 @@ model_test=$(node -e "
     progFirst: progFirst, progAgain: progAgain, progNew: progNew,
     exEvidence: exEvidence, exRisk: exRisk,
     isArrayLikeRealArray: isArrayLikeRealArray, duckTypedCve: duckTypedCve, duckTypedExploit: duckTypedExploit,
-    kevMatches: kevMatches, ucSplit: ucSplit, safeOut: safeOut, crashes: crashes, states: states, fixMerged: fixMerged,
+    kevMatches: kevMatches, ucSplit: ucSplit, safeOut: safeOut, notifyOut: notifyOut, crashes: crashes, states: states, fixMerged: fixMerged,
     fixSumFixable: fixSum.fixable, fixSumTotal: fixSum.total
   }));
 " "$ROOT/SentryModel.js" 2>/dev/null)
@@ -732,6 +733,8 @@ if [[ -n $model_test ]]; then
   t "SentryModel: bad feed entries never crash the panel data" jq -e '.crashes == 0' <<<"$model_test"
   t "SentryModel.safeText: no markup survives, length is limited" \
     jq -e '(.safeOut | test("[<>]") | not) and (.safeOut | endswith("||abc"))' <<<"$model_test"
+  t "SentryModel.notifyText: a title or body starting with - can't be read as a notification option" \
+    jq -e '.notifyOut == [" --exec", " -u", " --image=x", " -50% off", "ok", "\u2039b\u203a-x", ""]' <<<"$model_test"
   t "SentryModel.sourceState: error, stale, partial, ok" \
     jq -e '.states == "error,stale,partial,ok"' <<<"$model_test"
   t "SentryModel.kevRecentFilter: excludes old entries" \
@@ -1768,7 +1771,7 @@ echo "== text safety =="
 t "every Text block in the panel is plain text" \
   test "$(grep -cE '(^|[^A-Za-z])Text \{' Panel.qml)" = "$(grep -A1 -E '(^|[^A-Za-z])Text \{' Panel.qml | grep -c 'textFormat: Text.PlainText')"
 t "the bar tooltip is cleaned" grep -q 'tooltipText: SentryModel.safeText(root.summary)' Panel.qml
-t "notifications are cleaned" grep -q 'SentryModel.safeText(headline, 200), SentryModel.safeText(body, 500)' Panel.qml
+t "notifications are cleaned" grep -q 'SentryModel.notifyText(headline, 200), SentryModel.notifyText(body, 500)' Panel.qml
 
 echo
 echo "== attacks (fake feeds, no network) =="

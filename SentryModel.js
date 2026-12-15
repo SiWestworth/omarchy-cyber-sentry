@@ -1029,6 +1029,16 @@ function foreignPackages(aurList, flatpakList) {
 
 // For text handed to Omarchy parts that may read it as markup (the bar
 // tooltip, notifications): no tag can survive without angle brackets.
+// Text for an argument after omarchy-notification-send's options. The sender
+// reads a title or body that is exactly an option name ("--exec", "-u",
+// "--image" …) as that option and exits, so a feed entry with such a
+// description would silently drop its own alert. A leading space keeps any
+// text starting with "-" from ever matching an option.
+function notifyText(text, max) {
+  var t = safeText(text, max)
+  return t.charAt(0) === "-" ? " " + t : t
+}
+
 function safeText(text, max) {
   return String(text === undefined || text === null ? "" : text)
     .replace(/</g, "\u2039").replace(/>/g, "\u203a").slice(0, max || 500)
