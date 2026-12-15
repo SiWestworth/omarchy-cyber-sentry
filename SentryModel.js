@@ -382,6 +382,9 @@ function hostGuideKey(row) {
   var k = id.split(":")[0]
   return HOST_GUIDE[k] ? k : ""
 }
+// A VS Code extension id as the marketplace allows it: publisher.name, each
+// part letters, digits and hyphens, starting with a letter or digit.
+var EXT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9-]*$/
 function hostCommand(row, key) {
   var g = HOST_GUIDE[key] || {}
   if (key === "integrity") {
@@ -394,7 +397,10 @@ function hostCommand(row, key) {
   if (key === "ext") {
     if ((row.kind === "malicious" || row.kind === "hidden-code") && row.extId) {
       var cli = { "VS Code": "code", "VS Code Insiders": "code-insiders", "Code - OSS": "code-oss", "VSCodium": "codium", "Cursor": "cursor", "Windsurf": "windsurf" }[row.where]
-      return cli ? cli + " --uninstall-extension " + row.extId : ""
+      // The id comes from the editor's own extension metadata, which a
+      // malicious extension controls: only a well-formed publisher.name id
+      // becomes a command, and it goes in as one quoted, literal argument.
+      return cli && EXT_ID_RE.test(row.extId) ? cli + " --uninstall-extension '" + row.extId + "'" : ""
     }
     return ""
   }
