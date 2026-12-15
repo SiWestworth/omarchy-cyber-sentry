@@ -385,15 +385,23 @@ function hostGuideKey(row) {
 // A VS Code extension id as the marketplace allows it: publisher.name, each
 // part letters, digits and hyphens, starting with a letter or digit.
 var EXT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9][A-Za-z0-9-]*$/
+// The other names that go into a Host command, checked the same way so no
+// value can carry shell syntax or pose as an option. None of these character
+// sets needs quoting in a shell, except the backslash in systemd's escaped
+// unit names (dev-disk-by\\x2duuid…), so units go in single-quoted.
+var PKG_NAME_RE = /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/      // pacman package
+var UNIT_NAME_RE = /^[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]*$/ // systemd unit
+var MISE_NAME_RE = /^[A-Za-z0-9@][A-Za-z0-9@:/._+-]*$/      // mise tool, e.g. node, npm:@scope/pkg
 function hostCommand(row, key) {
   var g = HOST_GUIDE[key] || {}
   if (key === "integrity") {
     if (row.id === "integrity:stale") return "systemctl status cyber-sentry-integrity.timer"
-    if (Array.isArray(row.packages) && row.packages.length > 0) return "sudo pacman -S " + row.packages.join(" ")
+    if (Array.isArray(row.packages) && row.packages.length > 0)
+      return row.packages.every(function(p) { return PKG_NAME_RE.test(p) }) ? "sudo pacman -S " + row.packages.join(" ") : ""
     return row.status === "info" && /Not set up/.test(row.detail) ? INTEGRITY_SETUP : ""
   }
-  if (key === "expose") return row.scored && row.unit ? "systemd-analyze security " + row.unit : "ss -tulnp"
-  if (key === "pkgbuild") return row.package ? "pacman -Qi " + row.package : ""
+  if (key === "expose") return row.scored && UNIT_NAME_RE.test(row.unit) ? "systemd-analyze security '" + row.unit + "'" : "ss -tulnp"
+  if (key === "pkgbuild") return PKG_NAME_RE.test(row.package) ? "pacman -Qi " + row.package : ""
   if (key === "ext") {
     if ((row.kind === "malicious" || row.kind === "hidden-code") && row.extId) {
       var cli = { "VS Code": "code", "VS Code Insiders": "code-insiders", "Code - OSS": "code-oss", "VSCodium": "codium", "Cursor": "cursor", "Windsurf": "windsurf" }[row.where]
@@ -405,7 +413,7 @@ function hostCommand(row, key) {
     return ""
   }
   if (key === "eol") {
-    if (row.source === "mise") return "mise ls " + (row.name || "")
+    if (row.source === "mise") return !row.name ? "mise ls" : MISE_NAME_RE.test(row.name) ? "mise ls " + row.name : ""
     if (row.source === "flatpak") return "flatpak update"
     return ""
   }
