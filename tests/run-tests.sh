@@ -489,6 +489,21 @@ model_test=$(node -e "
     files:[{kind:'changed',package:'coreutils',path:'/usr/bin/ls',why:'Size mismatch'},{kind:'changed',package:'coreutils',path:'/usr/bin/cp',why:'Size mismatch'},{kind:'changed',package:'pam',path:'/etc/pam.d/su',why:'SHA256 checksum mismatch'}]})[0]);
   const hdExt = mod.hostDetail(mod.extChecks({ok:true, listOk:true, listSize:3, editors:[{editor:'VS Code',count:1}], browsers:[],
     findings:[{kind:'malicious',where:'VS Code',id:'evil.pub',version:'1.0',detail:'d'}]})[1]);
+  const extCmd = (id) => mod.hostDetail(mod.extChecks({ok:true, listOk:true, listSize:3, editors:[{editor:'VS Code',count:1}], browsers:[],
+    findings:[{kind:'hidden-code',where:'VS Code',id:id,version:'1.0',detail:'d'}]})[1]).command;
+  const hdExtBad = ['evil.pub; touch /tmp/pwned', 'evil.pub\\x24(id)', 'evil.pub\\x60id\\x60', 'evil.pub\\x27 x \\x27', 'evil.pub\\nid',
+    '-x.pub', 'evil', 'evil.pub.extra', 'evil.pub ', ''].map(extCmd);
+  const pkgbuildCmd = (pkg) => mod.hostCommand({package: pkg}, 'pkgbuild');
+  const intCmd = (pkgs) => mod.hostCommand({id: 'integrity:changed', packages: pkgs}, 'integrity');
+  const unitCmd = (unit) => mod.hostCommand({scored: true, unit: unit}, 'expose');
+  const miseCmd = (name) => mod.hostCommand({source: 'mise', name: name}, 'eol');
+  const hostCmdBad = {
+    pkgbuild: ['x; id', 'x\\x24(id)', '-x', '.x', 'a b', ''].map(pkgbuildCmd),
+    integrity: [['coreutils', 'x;id'], ['-x']].map(intCmd),
+    mise: ['node; id', 'node\\x60id\\x60', '-x', 'a b'].map(miseCmd) };
+  const hostCmdGood = { pkgbuild: pkgbuildCmd('lib32-gcc-libs'), plus: pkgbuildCmd('gtk+'), at: pkgbuildCmd('yay-bin'),
+    integrity: intCmd(['coreutils', 'pam']), unit: unitCmd('dev-disk-by\\\\x2duuid.swap'), unitBad: unitCmd('x\\x27; id; \\x27'),
+    unitDash: unitCmd('-x'), mise: miseCmd('npm:@scope/pkg'), miseAll: miseCmd('') };
   const hdSvc = mod.hostDetail(mod.exposeChecks({ok:true, firewall:false, services:[{name:'sshd',unit:'sshd.service',kind:'system',reach:'all',ports:['22/tcp'],exposure:9.6}]})[0]);
   const hdApp = mod.hostDetail(mod.exposeChecks({ok:true, firewall:false, services:[{name:'foot',unit:'x.scope',kind:'app',reach:'network',ports:['8000/tcp'],exposure:null}]})[0]);
   const weaponNoCrash = (() => { try { mod.weaponMerge(wRows, null, null); mod.weaponMerge(wRows, {ok:true,matches:{'CVE-2026-0005':'junk'}}, {}); return true } catch (e) { return false } })();
@@ -576,7 +591,7 @@ model_test=$(node -e "
     exNoFw: exNoFw, exFw: exFw, exNone: exNone, binRows: binRows,
     eolGrouped: eolGrouped, progNoteGone: progNoteGone, progNote: progNote, progNoteEmpty: progNoteEmpty,
     pkgKeys: [pkgKeyA.notifyKey, pkgKeyB.notifyKey], extKeys: [extKey('1.0'), extKey('2.0')],
-    hdKeys: hdKeys, hdFirewallOff: hdFirewallOff, hdOk: hdOk, hdPersist: hdPersist, hdInt: hdInt, hdExt: hdExt, hdSvc: hdSvc, hdApp: hdApp,
+    hdKeys: hdKeys, hdFirewallOff: hdFirewallOff, hdOk: hdOk, hdPersist: hdPersist, hdInt: hdInt, hdExt: hdExt, hdExtBad: hdExtBad, hostCmdBad: hostCmdBad, hostCmdGood: hostCmdGood, hdSvc: hdSvc, hdApp: hdApp,
     progFirst: progFirst, progAgain: progAgain, progNew: progNew,
     exEvidence: exEvidence, exRisk: exRisk,
     isArrayLikeRealArray: isArrayLikeRealArray, duckTypedCve: duckTypedCve, duckTypedExploit: duckTypedExploit,
@@ -676,9 +691,18 @@ if [[ -n $model_test ]]; then
   t "SentryModel.hostDetail: changed files list every file and reinstall each package once" \
     jq -e '(.hdInt.text | test("/usr/bin/cp")) and .hdInt.command == "sudo pacman -S coreutils pam"' <<<"$model_test"
   t "SentryModel.hostDetail: a malicious VS Code extension gets its uninstall command" \
-    jq -e '.hdExt.command == "code --uninstall-extension evil.pub"' <<<"$model_test"
+    jq -e '.hdExt.command == "code --uninstall-extension '"'"'evil.pub'"'"'"' <<<"$model_test"
+  t "SentryModel.hostDetail: an extension id that isn't publisher.name gets no command (no shell injection)" \
+    jq -e '(.hdExtBad | length) == 10 and all(.hdExtBad[]; . == "")' <<<"$model_test"
   t "SentryModel.hostDetail: a reachable service links to its sandbox report" \
-    jq -e '.hdSvc.command == "systemd-analyze security sshd.service" and .hdApp.command == "ss -tulnp"' <<<"$model_test"
+    jq -e '.hdSvc.command == "systemd-analyze security '"'"'sshd.service'"'"'" and .hdApp.command == "ss -tulnp"' <<<"$model_test"
+  t "SentryModel.hostCommand: package and mise names that could carry shell syntax get no command" \
+    jq -e '[.hostCmdBad[][]] | length == 12 and all(. == "")' <<<"$model_test"
+  t "SentryModel.hostCommand: a unit name that could carry shell syntax falls back to ss -tulnp" \
+    jq -e '.hostCmdGood.unitBad == "ss -tulnp" and .hostCmdGood.unitDash == "ss -tulnp"' <<<"$model_test"
+  t "SentryModel.hostCommand: real package, unit and mise names still get their command" \
+    jq -e '.hostCmdGood | .pkgbuild == "pacman -Qi lib32-gcc-libs" and .plus == "pacman -Qi gtk+" and .integrity == "sudo pacman -S coreutils pam"
+      and .unit == "systemd-analyze security '"'"'dev-disk-by\\x2duuid.swap'"'"'" and .mise == "mise ls npm:@scope/pkg" and .miseAll == "mise ls"' <<<"$model_test"
   t "SentryModel.weaponMerge: missing or junk data never crashes" \
     jq -e '.weaponNoCrash == true' <<<"$model_test"
   t "SentryModel.ssvcText: no exploitation reads as such" \
