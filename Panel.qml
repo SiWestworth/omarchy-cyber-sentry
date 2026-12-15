@@ -1209,7 +1209,7 @@ Panel {
     // was silently failing to send because of it.
     notificationProcess.command = ["/usr/bin/omarchy-notification-send", "--app-name", "sentry",
       "-u", isUrgent ? "critical" : "normal", "-g", shieldGlyph,
-      SentryModel.safeText(headline, 200), SentryModel.safeText(body, 500)]
+      SentryModel.notifyText(headline, 200), SentryModel.notifyText(body, 500)]
     notificationProcess.running = true
   }
 

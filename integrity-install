@@ -53,7 +53,28 @@ NoNewPrivileges=yes
 PrivateNetwork=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+# Read-only rather than hidden: hiding /home and /root makes pacman -Qkk
+# report their permissions as changed.
+ProtectHome=read-only
+# Root only needs to read every file; it keeps no other power.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0022
 StateDirectory=cyber-sentry
 UNIT
 

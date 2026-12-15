@@ -205,6 +205,7 @@ model_test=$(node -e "
       try { const r = mod.buildRows(...a); mod.installMerge(r, {sudo:'1'}); mod.fixArgs(r); mod.sortBySeverity(r); mod.affectedCount(b, 'Low'); r.forEach(x => { mod.riskScore(x); mod.notificationText(x); }); } catch (e) { crashes++; }
     }
   }
+  const notifyOut = ['--exec', '-u', '--image=x', '-50% off', 'ok', '<b>-x', null].map(x => mod.notifyText(x, 500));
   const safeOut = mod.safeText('<img src=\"x\">A & B') + '|' + mod.safeText(null) + '|' + mod.safeText('abcdef', 3);
   const states = [{ok:false},{ok:true,stale:true},{ok:true,failed:1},{ok:true}].map(mod.sourceState).join(',');
 
@@ -595,7 +596,7 @@ model_test=$(node -e "
     progFirst: progFirst, progAgain: progAgain, progNew: progNew,
     exEvidence: exEvidence, exRisk: exRisk,
     isArrayLikeRealArray: isArrayLikeRealArray, duckTypedCve: duckTypedCve, duckTypedExploit: duckTypedExploit,
-    kevMatches: kevMatches, ucSplit: ucSplit, safeOut: safeOut, crashes: crashes, states: states, fixMerged: fixMerged,
+    kevMatches: kevMatches, ucSplit: ucSplit, safeOut: safeOut, notifyOut: notifyOut, crashes: crashes, states: states, fixMerged: fixMerged,
     fixSumFixable: fixSum.fixable, fixSumTotal: fixSum.total
   }));
 " "$ROOT/SentryModel.js" 2>/dev/null)
@@ -732,6 +733,8 @@ if [[ -n $model_test ]]; then
   t "SentryModel: bad feed entries never crash the panel data" jq -e '.crashes == 0' <<<"$model_test"
   t "SentryModel.safeText: no markup survives, length is limited" \
     jq -e '(.safeOut | test("[<>]") | not) and (.safeOut | endswith("||abc"))' <<<"$model_test"
+  t "SentryModel.notifyText: a title or body starting with - can't be read as a notification option" \
+    jq -e '.notifyOut == [" --exec", " -u", " --image=x", " -50% off", "ok", "\u2039b\u203a-x", ""]' <<<"$model_test"
   t "SentryModel.sourceState: error, stale, partial, ok" \
     jq -e '.states == "error,stale,partial,ok"' <<<"$model_test"
   t "SentryModel.kevRecentFilter: excludes old entries" \
@@ -1288,6 +1291,9 @@ t "integrity-fetch says 'not set up' when there is no result" jq -e '.ok == true
 fj=$(./integrity-fetch)
 t "integrity-fetch runs on this machine" jq -e '.ok == true' <<<"$fj"
 t "integrity-install refuses to run without root" bash -c "! ./integrity-install 2>/dev/null"
+t "integrity-install: the root service keeps only the power to read files" \
+  bash -c 'grep -qx "CapabilityBoundingSet=CAP_DAC_READ_SEARCH" integrity-install && grep -qx "ProtectHome=read-only" integrity-install && grep -qx "SystemCallFilter=@system-service" integrity-install && grep -qx "PrivateNetwork=yes" integrity-install'
+t "binaudit-fetch: xargs runs sh by its full path" grep -qF "/usr/bin/sh -c 'exec /usr/bin/find" binaudit-fetch
 t "integrity-check never sources files from the plugin folder" bash -c "! grep -qE '^[^#]*(source|\\. )[[:space:]]' integrity-check"
 
 echo
@@ -1540,6 +1546,18 @@ t "posture-fetch: unencrypted root and swap are named, zram is ignored" jq -e '.
 t "posture-fetch: a switched-off protected_symlinks is a warning" jq -e '.checks[] | select(.id=="kernel") | .status == "warn" and (.detail | test("fs.protected_symlinks=0"))' <<<"$pj"
 t "posture-fetch: sshd drop-in wins over the main file (first value)" jq -e '.checks[] | select(.id=="ssh") | .status == "warn" and (.detail | test("root can log in")) and (.detail | test("password logins") | not)' <<<"$pj"
 t "posture-fetch: rat-agent.service is reported as bad" jq -e '.checks[] | select(.id=="ioc") | .status == "bad" and (.detail | test("rat-agent"))' <<<"$pj"
+# An sshd Include value is config text: it must never run as shell code.
+# posture-fetch lowercases values, so the marker folder must be lowercase.
+inj=/tmp/cs-sentry-inj-$$-$RANDOM; mkdir -m 700 "$inj"
+cp "$P/etc/ssh/sshd_config" "$envp/sshd_config.keep"
+# No spaces: posture-fetch splits an Include value on whitespace.
+for payload in "\$(id>$inj/m1)" "x';id>$inj/m2;'" "x;id>$inj/m3" "\`id>$inj/m4\`"; do
+  printf 'Include %s\nPasswordAuthentication no\n' "$payload" >"$P/etc/ssh/sshd_config"
+  posture >/dev/null
+done
+cp "$envp/sshd_config.keep" "$P/etc/ssh/sshd_config"
+t "posture-fetch: an sshd Include value is never run as shell code" bash -c '! ls "$1"/m? >/dev/null 2>&1' _ "$inj"
+rm -rf "$inj"
 t "posture-fetch: count is warnings plus bad, bad counted apart" jq -e '.ok == true and .bad == 2 and .count == 8' <<<"$pj"
 t "posture-fetch: first run records a baseline without warning" jq -e '.checks[] | select(.id=="persistence") | .status == "ok"' <<<"$pj"
 t "posture-fetch: package-owned files are left out of the baseline" bash -c "grep -q 'mine.sh' '$envp/state/cyber-sentry-persistence.txt' && ! grep -q 'pkg.sh' '$envp/state/cyber-sentry-persistence.txt'"
@@ -1768,7 +1786,7 @@ echo "== text safety =="
 t "every Text block in the panel is plain text" \
   test "$(grep -cE '(^|[^A-Za-z])Text \{' Panel.qml)" = "$(grep -A1 -E '(^|[^A-Za-z])Text \{' Panel.qml | grep -c 'textFormat: Text.PlainText')"
 t "the bar tooltip is cleaned" grep -q 'tooltipText: SentryModel.safeText(root.summary)' Panel.qml
-t "notifications are cleaned" grep -q 'SentryModel.safeText(headline, 200), SentryModel.safeText(body, 500)' Panel.qml
+t "notifications are cleaned" grep -q 'SentryModel.notifyText(headline, 200), SentryModel.notifyText(body, 500)' Panel.qml
 
 echo
 echo "== attacks (fake feeds, no network) =="
