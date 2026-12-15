@@ -109,10 +109,8 @@ if [[ ${1:-} == "--force" ]] || needs_refresh; then
         continue
       fi
 
-      printf '%s\t%s\t%s\n' \
-        "$(echo "$title" | "$SENTRY_BIN_SED" 's/"/\\"/g')" \
-        "$(echo "$link" | "$SENTRY_BIN_SED" 's/"/\\"/g')" \
-        "$iso_date"
+      # Raw text: the jq -R below does all the JSON escaping.
+      printf '%s\t%s\t%s\n' "$title" "$link" "$iso_date"
     done | \
     "$SENTRY_BIN_JQ" -Rc 'split("\t") | {title: .[0], link: .[1], date: .[2]}' | \
     "$SENTRY_BIN_JQ" -sc --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \

@@ -253,7 +253,7 @@ check_ssh() {
   [[ -r $conf ]] || { add ssh "SSH server" unknown "Running, but its config can't be read"; return; }
   local vals
   vals=$("$BIN_AWK" -v root="$R" '
-    function scan(file,   line, k, v, n, f, i, files, cmd) {
+    function scan(file,   line, k, v, n, f, i, files, cmd, pat) {
       while ((getline line < file) > 0) {
         sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line)
         if (line == "") continue
@@ -264,7 +264,10 @@ check_ssh() {
           n = split(v, f, /[ \t]+/)
           for (i = 1; i <= n; i++) {
             if (f[i] !~ /^\//) f[i] = "/etc/ssh/" f[i]
-            cmd = "/usr/bin/bash -c '\''shopt -s nullglob; for x in " root f[i] "; do printf \"%s\\n\" \"$x\"; done | /usr/bin/sort'\''"
+            # The pattern is config text: it goes in as an argument ($1), quoted,
+            # and is only glob-expanded there, never parsed as shell code.
+            pat = root f[i]; gsub(/'\''/, "'\''\\'\'''\''", pat)
+            cmd = "/usr/bin/bash -c '\''shopt -s nullglob; for x in $1; do printf \"%s\\n\" \"$x\"; done | /usr/bin/sort'\'' _ '\''" pat "'\''"
             while ((cmd | getline inc) > 0) { depth++; scan(inc); depth--; if (stop) break }
             close(cmd)
           }

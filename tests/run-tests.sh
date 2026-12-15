@@ -1291,6 +1291,9 @@ t "integrity-fetch says 'not set up' when there is no result" jq -e '.ok == true
 fj=$(./integrity-fetch)
 t "integrity-fetch runs on this machine" jq -e '.ok == true' <<<"$fj"
 t "integrity-install refuses to run without root" bash -c "! ./integrity-install 2>/dev/null"
+t "integrity-install: the root service keeps only the power to read files" \
+  bash -c 'grep -qx "CapabilityBoundingSet=CAP_DAC_READ_SEARCH" integrity-install && grep -qx "ProtectHome=read-only" integrity-install && grep -qx "SystemCallFilter=@system-service" integrity-install && grep -qx "PrivateNetwork=yes" integrity-install'
+t "binaudit-fetch: xargs runs sh by its full path" grep -qF "/usr/bin/sh -c 'exec /usr/bin/find" binaudit-fetch
 t "integrity-check never sources files from the plugin folder" bash -c "! grep -qE '^[^#]*(source|\\. )[[:space:]]' integrity-check"
 
 echo
@@ -1543,6 +1546,18 @@ t "posture-fetch: unencrypted root and swap are named, zram is ignored" jq -e '.
 t "posture-fetch: a switched-off protected_symlinks is a warning" jq -e '.checks[] | select(.id=="kernel") | .status == "warn" and (.detail | test("fs.protected_symlinks=0"))' <<<"$pj"
 t "posture-fetch: sshd drop-in wins over the main file (first value)" jq -e '.checks[] | select(.id=="ssh") | .status == "warn" and (.detail | test("root can log in")) and (.detail | test("password logins") | not)' <<<"$pj"
 t "posture-fetch: rat-agent.service is reported as bad" jq -e '.checks[] | select(.id=="ioc") | .status == "bad" and (.detail | test("rat-agent"))' <<<"$pj"
+# An sshd Include value is config text: it must never run as shell code.
+# posture-fetch lowercases values, so the marker folder must be lowercase.
+inj=/tmp/cs-sentry-inj-$$-$RANDOM; mkdir -m 700 "$inj"
+cp "$P/etc/ssh/sshd_config" "$envp/sshd_config.keep"
+# No spaces: posture-fetch splits an Include value on whitespace.
+for payload in "\$(id>$inj/m1)" "x';id>$inj/m2;'" "x;id>$inj/m3" "\`id>$inj/m4\`"; do
+  printf 'Include %s\nPasswordAuthentication no\n' "$payload" >"$P/etc/ssh/sshd_config"
+  posture >/dev/null
+done
+cp "$envp/sshd_config.keep" "$P/etc/ssh/sshd_config"
+t "posture-fetch: an sshd Include value is never run as shell code" bash -c '! ls "$1"/m? >/dev/null 2>&1' _ "$inj"
+rm -rf "$inj"
 t "posture-fetch: count is warnings plus bad, bad counted apart" jq -e '.ok == true and .bad == 2 and .count == 8' <<<"$pj"
 t "posture-fetch: first run records a baseline without warning" jq -e '.checks[] | select(.id=="persistence") | .status == "ok"' <<<"$pj"
 t "posture-fetch: package-owned files are left out of the baseline" bash -c "grep -q 'mine.sh' '$envp/state/cyber-sentry-persistence.txt' && ! grep -q 'pkg.sh' '$envp/state/cyber-sentry-persistence.txt'"

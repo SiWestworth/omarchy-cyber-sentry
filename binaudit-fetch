@@ -116,7 +116,7 @@ candidates() {
   (( ${#foreign[@]} > 0 )) || return 0     # (-Ql with no names would list every package)
   "$SENTRY_BIN_PACMAN" -Qlq -- "${foreign[@]}" 2>/dev/null |
     "$SENTRY_BIN_GREP" -v '/$' |
-    "$BIN_XARGS" -r -d '\n' sh -c 'exec /usr/bin/find "$@" -maxdepth 0 -type f -perm /111 -size +200k 2>/dev/null' sh
+    "$BIN_XARGS" -r -d '\n' /usr/bin/sh -c 'exec /usr/bin/find "$@" -maxdepth 0 -type f -perm /111 -size +200k 2>/dev/null' sh
 }
 
 # --- 2. What is built into each ----------------------------------------------------------
