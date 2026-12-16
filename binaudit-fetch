@@ -26,6 +26,8 @@
 #   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment
 #     or ~/.config/go/env (what `go env -w` writes), with Go's own matching
 #   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
+#     All patterns are read exactly as Go reads them ([a-z] classes, \ escapes,
+#     a trailing /); one Go can't read holds back every Go module instead.
 #   - paths that cannot be public: no dot in the first part ("mytool/cmd"),
 #     an IP address, or a private-network name (.local, .lan, .internal,
 #     .corp, .home, .intranet, .private, .localdomain)
@@ -80,6 +82,52 @@ if [[ -f $go_env_file && ! -L $go_env_file ]]; then
     [[ $k =~ ^(GOPRIVATE|GONOSUMDB|GONOPROXY)$ ]] && patterns+=",${v//\"/}"
   done <"$go_env_file"
 fi
+# Go's own pattern rules (path.Match, via module.MatchPrefixPatterns), as an
+# anchored regex for jq: * and ? never cross "/", [a-z] / [^a-z] are classes,
+# \c is a literal c. Fails for a pattern Go calls malformed.
+go_re_char() { # one literal character, escaped if it is ASCII punctuation
+  if [[ $1 == [[:alnum:]] || $1 > $'\x7f' ]]; then printf '%s' "$1"; else printf '\\%s' "$1"; fi
+}
+go_glob_re() {
+  local LC_ALL=C.UTF-8 g=$1 out="" i=0 len c neg items nr lo hi
+  len=${#g}
+  while (( i < len )); do
+    c=${g:i:1}; i=$((i + 1))
+    case $c in
+      '*') out+='[^/]*' ;;
+      '?') out+='[^/]' ;;
+      '\') (( i < len )) || return 1; out+=$(go_re_char "${g:i:1}"); i=$((i + 1)) ;;
+      '[')
+        neg=""; [[ ${g:i:1} == '^' ]] && { neg="^"; i=$((i + 1)); }
+        items="" nr=0
+        while :; do
+          (( i < len )) || return 1
+          if [[ ${g:i:1} == ']' ]] && (( nr > 0 )); then i=$((i + 1)); break; fi
+          # One class character, as Go's getEsc reads it.
+          c=${g:i:1}; [[ $c == '-' || $c == ']' ]] && return 1
+          [[ $c == '\' ]] && { i=$((i + 1)); c=${g:i:1}; }
+          i=$((i + 1)); (( i < len )) || return 1
+          lo=$c hi=$c
+          if [[ ${g:i:1} == '-' ]]; then
+            i=$((i + 1)); c=${g:i:1}
+            [[ -z $c || $c == '-' || $c == ']' ]] && return 1
+            [[ $c == '\' ]] && { i=$((i + 1)); c=${g:i:1}; }
+            i=$((i + 1)); (( i < len )) || return 1
+            hi=$c
+          fi
+          nr=$((nr + 1))
+          # A reversed range matches nothing in Go; leave it out.
+          (( $(printf '%d' "'$lo") <= $(printf '%d' "'$hi") )) || continue
+          items+=$(go_re_char "$lo"); [[ $lo != "$hi" ]] && items+="-$(go_re_char "$hi")"
+        done
+        if [[ -n $items ]]; then out+="[$neg$items]"
+        elif [[ -n $neg ]]; then out+='[\s\S]'
+        else out+='(?!)'; fi ;;
+      *) out+=$(go_re_char "$c") ;;
+    esac
+  done
+  printf '^%s$' "$out"
+}
 # govulncheck, when installed, tells which Go advisories' code is really in a
 # program. It downloads the public Go vulnerability index and fetches
 # advisories by ID; it does not send module names anywhere.
@@ -216,18 +264,30 @@ fi
 # --- 3. Which libraries have known vulnerabilities (OSV.dev, batched) ------------------------
 all_libs=$("$SENTRY_BIN_JQ" -c '[.[].libs[]] | unique' <<<"$programs")
 if $skip_private; then
-  # Go's own rule (golang.org/x/mod/module.MatchPrefixPatterns): a glob
-  # matches when it matches the module path's first N parts, N being the
-  # number of parts in the glob.
-  libs=$("$SENTRY_BIN_JQ" -c --arg pats "$patterns" '
-    ($pats | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(length > 0))) as $globs
-    | def globre: split("/") | map(gsub("(?<c>[.+^$|(){}\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*"; "[^/]*") | gsub("\\?"; "[^/]")) | "^" + join("/") + "$";
+  # Go's own rule (golang.org/x/mod/module.MatchPrefixPatterns): a glob with
+  # N slashes, less any trailing "/", is matched against the module path's
+  # first N+1 parts. A pattern Go can't read makes every Go module private:
+  # a typo must not send what it was meant to hide.
+  globs='[]' bad_glob=false
+  IFS=',' read -ra pat_list <<<"$patterns"
+  for g in "${pat_list[@]}"; do
+    g=${g#"${g%%[![:space:]]*}"}; g=${g%"${g##*[![:space:]]}"}; g=${g%/}
+    [[ -n $g ]] || continue
+    if re=$(go_glob_re "$g"); then
+      n=${g//[!\/]/}
+      globs=$("$SENTRY_BIN_JQ" -c --arg re "$re" --argjson n "${#n}" '. + [{re: $re, n: $n}]' <<<"$globs")
+    else
+      bad_glob=true
+    fi
+  done
+  libs=$("$SENTRY_BIN_JQ" -c --argjson globs "$globs" --argjson bad "$bad_glob" '
       def private:
-        .[1] as $m | ($m | split("/")[0]) as $host
-        | ($host | contains(".") | not)
+        .[1] as $m | ($m | split("/")) as $parts | $parts[0] as $host
+        | $bad
+          or ($host | contains(".") | not)
           or ($host | test("^[0-9.]+(:[0-9]+)?$"))
           or ($host | test("\\.(local|lan|internal|corp|home|intranet|private|localdomain)(:[0-9]+)?$"))
-          or any($globs[]; . as $g | ($m | split("/") | .[0:($g | split("/") | length)] | join("/")) | test($g | globre));
+          or any($globs[]; . as $g | ($parts | length) > $g.n and ($parts[0:$g.n + 1] | join("/") | test($g.re)));
     [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (private | not))]' <<<"$all_libs") || die "could not apply the private-module filter"
 else
   libs=$all_libs
