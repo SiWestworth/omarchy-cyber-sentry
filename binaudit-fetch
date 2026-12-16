@@ -26,6 +26,8 @@
 #   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment
 #     or ~/.config/go/env (what `go env -w` writes), with Go's own matching
 #   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
+#     All patterns are read exactly as Go reads them ([a-z] classes, \ escapes,
+#     a trailing /); one Go can't read holds back every Go module instead.
 #   - paths that cannot be public: no dot in the first part ("mytool/cmd"),
 #     an IP address, or a private-network name (.local, .lan, .internal,
 #     .corp, .home, .intranet, .private, .localdomain)
@@ -73,13 +75,8 @@ force=false; [[ ${1:-} == --force ]] && force=true
 
 # --- which Go modules count as private -----------------------------------------------
 skip_private=true; [[ ${SENTRY_SKIP_PRIVATE:-1} == 0 ]] && skip_private=false
-go_env_file="${SENTRY_TEST_GO_ENV:-${XDG_CONFIG_HOME:-$H/.config}/go/env}"
-patterns="${SENTRY_PRIVATE_PATTERNS:-},${GOPRIVATE:-},${GONOSUMDB:-},${GONOPROXY:-}"
-if [[ -f $go_env_file && ! -L $go_env_file ]]; then
-  while IFS='=' read -r k v; do
-    [[ $k =~ ^(GOPRIVATE|GONOSUMDB|GONOPROXY)$ ]] && patterns+=",${v//\"/}"
-  done <"$go_env_file"
-fi
+sentry_go_private_setup "$H"
+patterns=$SENTRY_GO_PATTERNS
 # govulncheck, when installed, tells which Go advisories' code is really in a
 # program. It downloads the public Go vulnerability index and fetches
 # advisories by ID; it does not send module names anywhere.
@@ -216,19 +213,10 @@ fi
 # --- 3. Which libraries have known vulnerabilities (OSV.dev, batched) ------------------------
 all_libs=$("$SENTRY_BIN_JQ" -c '[.[].libs[]] | unique' <<<"$programs")
 if $skip_private; then
-  # Go's own rule (golang.org/x/mod/module.MatchPrefixPatterns): a glob
-  # matches when it matches the module path's first N parts, N being the
-  # number of parts in the glob.
-  libs=$("$SENTRY_BIN_JQ" -c --arg pats "$patterns" '
-    ($pats | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(length > 0))) as $globs
-    | def globre: split("/") | map(gsub("(?<c>[.+^$|(){}\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*"; "[^/]*") | gsub("\\?"; "[^/]")) | "^" + join("/") + "$";
-      def private:
-        .[1] as $m | ($m | split("/")[0]) as $host
-        | ($host | contains(".") | not)
-          or ($host | test("^[0-9.]+(:[0-9]+)?$"))
-          or ($host | test("\\.(local|lan|internal|corp|home|intranet|private|localdomain)(:[0-9]+)?$"))
-          or any($globs[]; . as $g | ($m | split("/") | .[0:($g | split("/") | length)] | join("/")) | test($g | globre));
-    [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (private | not))]' <<<"$all_libs") || die "could not apply the private-module filter"
+  # A pattern Go can't read makes every Go module private (see the library):
+  # a typo must not send what it was meant to hide.
+  libs=$("$SENTRY_BIN_JQ" -c --argjson globs "$SENTRY_GO_GLOBS" --argjson bad "$SENTRY_GO_BAD_GLOB" "$SENTRY_JQ_GO_PRIVATE"'
+    [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (.[1] | go_private | not))]' <<<"$all_libs") || die "could not apply the private-module filter"
 else
   libs=$all_libs
 fi

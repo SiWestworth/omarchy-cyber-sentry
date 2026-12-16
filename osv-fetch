@@ -16,7 +16,11 @@
 # already work passively. Arch's own official packages are NOT covered here
 # — OSV.dev has no "Arch Linux" ecosystem; that's what arch-fetch is for.
 #
-# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"findings":[...]}
+# Private Go modules (GOPRIVATE and friends, SENTRY_PRIVATE_PATTERNS, local
+# names; the rule is in _sentry-lib.sh) are never sent unless
+# SENTRY_SKIP_PRIVATE=0, and are counted in skippedPrivate.
+#
+# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"findings":[...]}
 # or {"ok":false,"error":"..."} — exiting 0 either way.
 
 set -uo pipefail
@@ -124,6 +128,25 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
     fi
   fi
 
+  # Private Go modules never leave the machine (unless SENTRY_SKIP_PRIVATE=0):
+  # the same rule as binaudit-fetch, GOPRIVATE and the plugin's own patterns
+  # included. If the check itself fails, the module is held back.
+  skipped_private=0
+  if [[ ${SENTRY_SKIP_PRIVATE:-1} != 0 && ${#packages[@]} -gt 0 ]]; then
+    sentry_go_private_setup "$HOME"
+    kept=()
+    for entry in "${packages[@]}"; do
+      IFS=$'\x1f' read -r eco name _ <<<"$entry"
+      if [[ $eco == Go ]]; then
+        priv=$("$SENTRY_BIN_JQ" -n --arg m "$name" --argjson globs "$SENTRY_GO_GLOBS" \
+          --argjson bad "$SENTRY_GO_BAD_GLOB" "$SENTRY_JQ_GO_PRIVATE"' $m | go_private' 2>/dev/null)
+        [[ $priv == false ]] || { skipped_private=$((skipped_private + 1)); continue; }
+      fi
+      kept+=("$entry")
+    done
+    packages=("${kept[@]}")
+  fi
+
   # Dedupe (ecosystem+name+version) and cap.
   if [[ ${#packages[@]} -gt 0 ]]; then
     mapfile -t packages < <(printf '%s\n' "${packages[@]}" | "$SENTRY_BIN_SORT" -u | "$SENTRY_BIN_HEAD" -n "$MAX_PACKAGES")
@@ -185,8 +208,8 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   [[ -n $all ]] || all="[]"
 
   printf '%s' "$all" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
-    --argjson scanned "$scanned" --argjson failed "$failed" \
-    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, findings:.}' > "$tmp" 2>/dev/null
+    --argjson scanned "$scanned" --argjson failed "$failed" --argjson skipped "$skipped_private" \
+    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, skippedPrivate:$skipped, findings:.}' > "$tmp" 2>/dev/null
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
   # A partial scan is shown now but retried at the next refresh.

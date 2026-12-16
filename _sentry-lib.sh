@@ -179,3 +179,97 @@ sentry_xml_is_plain() {
   [[ $first =~ $decl || $first =~ ^\<(rss|feed)[[:space:]\>] ]] || return 1
   ! LC_ALL=C "$SENTRY_BIN_GREP" -qaiE '<!(DOCTYPE|ENTITY)' "$file"
 }
+
+# --- Private Go modules ------------------------------------------------------
+# Which Go module names must never be sent to OSV.dev. Shared by binaudit-fetch
+# (modules built into programs) and osv-fetch (programs in ~/go/bin).
+#
+# Go's own pattern rules (path.Match, via module.MatchPrefixPatterns), as an
+# anchored regex for jq: * and ? never cross "/", [a-z] / [^a-z] are classes,
+# \c is a literal c. Fails for a pattern Go calls malformed.
+sentry_go_re_char() { # one literal character, escaped if it is ASCII punctuation
+  if [[ $1 == [[:alnum:]] || $1 > $'\x7f' ]]; then printf '%s' "$1"; else printf '\\%s' "$1"; fi
+}
+sentry_go_glob_re() {
+  local LC_ALL=C.UTF-8 g=$1 out="" i=0 len c neg items nr lo hi
+  len=${#g}
+  while (( i < len )); do
+    c=${g:i:1}; i=$((i + 1))
+    case $c in
+      '*') out+='[^/]*' ;;
+      '?') out+='[^/]' ;;
+      '\') (( i < len )) || return 1; out+=$(sentry_go_re_char "${g:i:1}"); i=$((i + 1)) ;;
+      '[')
+        neg=""; [[ ${g:i:1} == '^' ]] && { neg="^"; i=$((i + 1)); }
+        items="" nr=0
+        while :; do
+          (( i < len )) || return 1
+          if [[ ${g:i:1} == ']' ]] && (( nr > 0 )); then i=$((i + 1)); break; fi
+          # One class character, as Go's getEsc reads it.
+          c=${g:i:1}; [[ $c == '-' || $c == ']' ]] && return 1
+          [[ $c == '\' ]] && { i=$((i + 1)); c=${g:i:1}; }
+          i=$((i + 1)); (( i < len )) || return 1
+          lo=$c hi=$c
+          if [[ ${g:i:1} == '-' ]]; then
+            i=$((i + 1)); c=${g:i:1}
+            [[ -z $c || $c == '-' || $c == ']' ]] && return 1
+            [[ $c == '\' ]] && { i=$((i + 1)); c=${g:i:1}; }
+            i=$((i + 1)); (( i < len )) || return 1
+            hi=$c
+          fi
+          nr=$((nr + 1))
+          # A reversed range matches nothing in Go; leave it out.
+          (( $(printf '%d' "'$lo") <= $(printf '%d' "'$hi") )) || continue
+          items+=$(sentry_go_re_char "$lo"); [[ $lo != "$hi" ]] && items+="-$(sentry_go_re_char "$hi")"
+        done
+        if [[ -n $items ]]; then out+="[$neg$items]"
+        elif [[ -n $neg ]]; then out+='[\s\S]'
+        else out+='(?!)'; fi ;;
+      *) out+=$(sentry_go_re_char "$c") ;;
+    esac
+  done
+  printf '^%s$' "$out"
+}
+# Collects the private patterns (SENTRY_PRIVATE_PATTERNS, GOPRIVATE,
+# GONOSUMDB, GONOPROXY, from the environment and from Go's env file under home
+# folder $1) and sets SENTRY_GO_PATTERNS (raw, for cache fingerprints),
+# SENTRY_GO_GLOBS (JSON [{re, n}]) and SENTRY_GO_BAD_GLOB (true when a pattern
+# is one Go can't read: then every Go module counts as private).
+sentry_go_private_setup() {
+  local home=$1 env_file k v g re n
+  env_file="${SENTRY_TEST_GO_ENV:-${XDG_CONFIG_HOME:-$home/.config}/go/env}"
+  SENTRY_GO_PATTERNS="${SENTRY_PRIVATE_PATTERNS:-},${GOPRIVATE:-},${GONOSUMDB:-},${GONOPROXY:-}"
+  if [[ -f $env_file && ! -L $env_file ]]; then
+    while IFS='=' read -r k v; do
+      [[ $k =~ ^(GOPRIVATE|GONOSUMDB|GONOPROXY)$ ]] && SENTRY_GO_PATTERNS+=",${v//\"/}"
+    done <"$env_file"
+  fi
+  SENTRY_GO_GLOBS='[]' SENTRY_GO_BAD_GLOB=false
+  local -a list; IFS=',' read -ra list <<<"$SENTRY_GO_PATTERNS"
+  for g in "${list[@]}"; do
+    g=${g#"${g%%[![:space:]]*}"}; g=${g%"${g##*[![:space:]]}"}; g=${g%/}
+    [[ -n $g ]] || continue
+    if re=$(sentry_go_glob_re "$g"); then
+      n=${g//[!\/]/}
+      SENTRY_GO_GLOBS=$("$SENTRY_BIN_JQ" -c --arg re "$re" --argjson n "${#n}" '. + [{re: $re, n: $n}]' <<<"$SENTRY_GO_GLOBS") ||
+        SENTRY_GO_BAD_GLOB=true
+    else
+      SENTRY_GO_BAD_GLOB=true
+    fi
+  done
+}
+
+# jq definition: `go_private` is true for a module path (the input) that
+# must stay on this machine. Needs --argjson globs "$SENTRY_GO_GLOBS" and
+# --argjson bad "$SENTRY_GO_BAD_GLOB". Go's rule (module.MatchPrefixPatterns):
+# a pattern with N slashes is matched against the path's first N+1 parts.
+# Paths that can't be public count too: no dot in the first part, an IP
+# address, or a private-network name.
+readonly SENTRY_JQ_GO_PRIVATE='
+  def go_private:
+    split("/") as $parts | $parts[0] as $host
+    | $bad
+      or ($host | contains(".") | not)
+      or ($host | test("^[0-9.]+(:[0-9]+)?$"))
+      or ($host | test("\\.(local|lan|internal|corp|home|intranet|private|localdomain)(:[0-9]+)?$"))
+      or any($globs[]; . as $g | ($parts | length) > $g.n and ($parts[0:$g.n + 1] | join("/") | test($g.re)));'

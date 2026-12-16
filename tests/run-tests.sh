@@ -1038,6 +1038,33 @@ osv_empty_json=$(jq -c . <<<"$osv_empty_out" 2>/dev/null || echo "{}")
 t "osv-fetch with no ecosystem tools present is ok:true with 0 scanned, not an error" \
   jq -e '.ok == true and .scanned == 0 and .count == 0' <<<"$osv_empty_json"
 
+# Programs in ~/go/bin: private Go modules are never sent (same rule as
+# binaudit-fetch). SENTRY_OSV_MAX_PACKAGES=0 keeps these runs offline: the
+# private filter runs before the cap, so skippedPrivate is still counted.
+env6=$(new_env)
+mkdir -p "$env6/cache/omarchy-cyber-sentry" "$env6/gobin" "$env6/home/.config/go"
+cat >"$env6/fake-go" <<'EOF'
+#!/bin/bash
+# fake `go version -m FILE`: the module path and version are the file's text
+read -r mod ver <"$3"; printf '%s: go1.22.0\n\tpath\t%s\n\tmod\t%s\t%s\th1:x\n' "$3" "$mod" "$mod" "$ver"
+EOF
+chmod +x "$env6/fake-go"
+i=0
+for m in "git.corp.example/tool v1.0.0" "github.com/acme2/cli v0.3.0" "mytool/cmd v0.0.1" "github.com/public/tool v1.2.3"; do
+  i=$((i + 1)); echo "$m" >"$env6/gobin/tool$i"; chmod +x "$env6/gobin/tool$i"
+done
+echo 'GOPRIVATE=git.corp.example' >"$env6/home/.config/go/env"
+osv_go() {
+  XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
+  SENTRY_TEST_GO_ENV="$env6/home/.config/go/env" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
+}
+t "osv-fetch: GOPRIVATE, a Go class pattern and a local name keep ~/go/bin modules from being sent" \
+  jq -e '.ok == true and .skippedPrivate == 3' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[0-9]/')"
+t "osv-fetch: a private pattern Go can't read holds back every Go module" \
+  jq -e '.ok == true and .skippedPrivate == 4' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[')"
+t "osv-fetch: with the option off, no module is held back" \
+  jq -e '.ok == true and .skippedPrivate == 0' <<<"$(osv_go env SENTRY_SKIP_PRIVATE=0)"
+
 # mise-managed installs are read from disk; alias symlinks are not re-read.
 env5b=$(new_env)
 mkdir -p "$env5b/cache" "$env5b/mise/node/1.0.0/lib/node_modules/lodash" \
@@ -1400,6 +1427,19 @@ t "binaudit-fetch: Go programs too old to read are listed, not silently dropped"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
 t "binaudit-fetch: turning the option off sends every module (and the cached result is not reused)" bash -c "grep -q 'git.corp.example' '$envb/body.log'"
+# Private patterns are read the way Go reads them (path.Match): classes
+# and a trailing "/" work, and a pattern Go can't read holds every module back.
+bin_pats() { : >"$envb/body.log"; SENTRY_PRIVATE_PATTERNS="$1" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
+  SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch --force >/dev/null 2>&1; }
+bin_pats 'github.com/acme[0-9]/*'
+t "binaudit-fetch: a Go character class in a private pattern keeps the module from being sent" \
+  bash -c "! grep -q 'acme2/public' '$envb/body.log' && grep -q 'golang.org/x/net' '$envb/body.log'"
+bin_pats 'github.com/[^x]cme2/'
+t "binaudit-fetch: a negated class and a trailing / in a private pattern work as in Go" \
+  bash -c "! grep -q 'acme2/public' '$envb/body.log' && grep -q 'golang.org/x/net' '$envb/body.log'"
+bin_pats 'github.com/acme['
+t "binaudit-fetch: a private pattern Go can't read keeps every Go module back (stdlib and crates still checked)" \
+  bash -c "jq -e '([.queries[] | select(.package.ecosystem == \"Go\") | .package.name] | unique == [\"stdlib\"]) and any(.queries[]; .package.ecosystem == \"crates.io\")' '$envb/body.log'"
 t "binaudit-fetch: only library names and versions are sent, never file paths" bash -c "! grep -q '$envb' '$envb/body.log'"
 t "binaudit-fetch: a GO advisory and its GHSA twin count once" jq -e '.vulnCount == 2 and (.ids | index("GHSA-aaaa-bbbb-cccc") == null)' <<<"$(prog gotool)"
 t "binaudit-fetch: severity comes from the GHSA twin when Go gives none" jq -e '.severity == "CRITICAL"' <<<"$(prog gotool)"

@@ -237,15 +237,18 @@ against OSV.dev, like the pip/npm checks. Private Go modules are never sent
 
 - modules matching `GOPRIVATE`, `GONOSUMDB` or `GONOPROXY`, from your
   environment or `~/.config/go/env` (what `go env -w` writes), matched the
-  way Go matches them
+  way Go matches them (`[a-z]` classes, `\` escapes and a trailing `/`
+  included). A pattern Go can't read holds back every Go module, so a typo
+  never sends what it was meant to hide
 - modules matching the plugin's own *Extra private Go modules* setting
   (same comma-separated globs, e.g. `github.com/mycorp/*,*.corp.example`)
 - names that can't be public: no dot in the first part (`mytool/cmd`), an
   IP address, or a private-network host (`.local`, `.lan`, `.internal`,
   `.corp`, `.home`, `.intranet`, `.private`, `.localdomain`)
 
-Rust needs no filter: only crates from the public crates.io registry are
-read. Each affected program is one row in
+The same rule covers the programs in `~/go/bin` that the OSV.dev package
+check looks up. Rust needs no filter: only crates from the public crates.io
+registry are read. Each affected program is one row in
 the Dev tab with the number of known vulnerabilities, the worst severity and
 the version of each library that fixes them. A Go advisory and its GitHub
 twin count once. RustSec "unmaintained crate" notices are left out. Go's own
