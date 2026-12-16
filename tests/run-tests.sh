@@ -1038,6 +1038,33 @@ osv_empty_json=$(jq -c . <<<"$osv_empty_out" 2>/dev/null || echo "{}")
 t "osv-fetch with no ecosystem tools present is ok:true with 0 scanned, not an error" \
   jq -e '.ok == true and .scanned == 0 and .count == 0' <<<"$osv_empty_json"
 
+# Programs in ~/go/bin: private Go modules are never sent (same rule as
+# binaudit-fetch). SENTRY_OSV_MAX_PACKAGES=0 keeps these runs offline: the
+# private filter runs before the cap, so skippedPrivate is still counted.
+env6=$(new_env)
+mkdir -p "$env6/cache/omarchy-cyber-sentry" "$env6/gobin" "$env6/home/.config/go"
+cat >"$env6/fake-go" <<'EOF'
+#!/bin/bash
+# fake `go version -m FILE`: the module path and version are the file's text
+read -r mod ver <"$3"; printf '%s: go1.22.0\n\tpath\t%s\n\tmod\t%s\t%s\th1:x\n' "$3" "$mod" "$mod" "$ver"
+EOF
+chmod +x "$env6/fake-go"
+i=0
+for m in "git.corp.example/tool v1.0.0" "github.com/acme2/cli v0.3.0" "mytool/cmd v0.0.1" "github.com/public/tool v1.2.3"; do
+  i=$((i + 1)); echo "$m" >"$env6/gobin/tool$i"; chmod +x "$env6/gobin/tool$i"
+done
+echo 'GOPRIVATE=git.corp.example' >"$env6/home/.config/go/env"
+osv_go() {
+  XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
+  SENTRY_TEST_GO_ENV="$env6/home/.config/go/env" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
+}
+t "osv-fetch: GOPRIVATE, a Go class pattern and a local name keep ~/go/bin modules from being sent" \
+  jq -e '.ok == true and .skippedPrivate == 3' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[0-9]/')"
+t "osv-fetch: a private pattern Go can't read holds back every Go module" \
+  jq -e '.ok == true and .skippedPrivate == 4' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[')"
+t "osv-fetch: with the option off, no module is held back" \
+  jq -e '.ok == true and .skippedPrivate == 0' <<<"$(osv_go env SENTRY_SKIP_PRIVATE=0)"
+
 # mise-managed installs are read from disk; alias symlinks are not re-read.
 env5b=$(new_env)
 mkdir -p "$env5b/cache" "$env5b/mise/node/1.0.0/lib/node_modules/lodash" \

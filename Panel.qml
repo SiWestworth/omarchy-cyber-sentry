@@ -1549,6 +1549,9 @@ Panel {
     id: osvProcess
     running: false
     command: []
+    // Same private-module rule as the program check: never send them.
+    environment: ({ SENTRY_SKIP_PRIVATE: root.binauditSkipPrivate ? "1" : "0",
+                    SENTRY_PRIVATE_PATTERNS: root.binauditPrivatePatterns })
     stdout: StdioCollector { id: osvStdout; waitForEnd: true }
     stderr: StdioCollector { id: osvStderr; waitForEnd: true }
     onExited: function(exitCode) { root.applyOsv(exitCode, osvStdout.text, osvStderr.text) }
