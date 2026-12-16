@@ -54,57 +54,157 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   # ecosystems are actually present on this machine.
   packages=()
 
+  # Only packages that come from the public registries are sent. Anything
+  # installed from a folder, a git repository or another registry, or
+  # covered by the user's own registry settings, stays on this machine
+  # (unless SENTRY_SKIP_PRIVATE=0) and is counted in skippedPrivate.
+  skip_private=true; [[ ${SENTRY_SKIP_PRIVATE:-1} == 0 ]] && skip_private=false
+  skipped_private=0
+  # True (and counted) when a package must not be sent.
+  hold() { $skip_private || return 1; skipped_private=$((skipped_private + 1)); return 0; }
+
   # --- pip (PyPI) ------------------------------------------------------------
+  # pip_index_private PREFIX: true when pip is set to install from anywhere but
+  # PyPI (another or an extra index, or find-links), by the environment or a
+  # pip config file (pip's own list, plus PREFIX/pip.conf): then any installed
+  # package may be private, so none is sent. A config file that exists but
+  # can't be read counts too.
+  pip_index_private() {
+    local f conf rc line
+    [[ -n ${PIP_EXTRA_INDEX_URL:-}${PIP_FIND_LINKS:-} ]] && return 0
+    [[ -z ${PIP_INDEX_URL:-} || $PIP_INDEX_URL =~ ^https://pypi\.org/simple/?$ ]] || return 0
+    for f in "${PIP_CONFIG_FILE:-}" /etc/pip.conf /etc/xdg/pip/pip.conf \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/pip/pip.conf" "$HOME/.pip/pip.conf" ${1:+"$1/pip.conf"}; do
+      [[ $f == /dev/null ]] && continue
+      conf=$(sentry_read_conf "$f"); rc=$?
+      (( rc == 2 )) && return 0
+      (( rc == 0 )) || continue
+      while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*(index[-_]url|extra[-_]index[-_]url|find[-_]links)[[:space:]]*[=:][[:space:]]*(.*)$ ]]; then
+          [[ ${BASH_REMATCH[1]} == index[-_]url && ${BASH_REMATCH[2]} =~ ^https://pypi\.org/simple/?[[:space:]]*$ ]] || return 0
+        fi
+      done <<<"$conf"
+    done
+    return 1
+  }
   if pip_bin=$(sentry_find_optional_bin "${SENTRY_TEST_PIP:-}" \
       /usr/bin/pip /usr/bin/pip3 "$HOME/.local/bin/pip" "$HOME/.local/bin/pip3"); then
-    while IFS=$'\t' read -r name version; do
-      [[ -n $name && -n $version ]] && packages+=("PyPI"$'\x1f'"$name"$'\x1f'"$version")
-    done < <("$pip_bin" list --format=json 2>/dev/null |
-      "$SENTRY_BIN_JQ" -r '.[]? | [(.name // ""), (.version // "")] | @tsv' 2>/dev/null)
+    pip_all=false; $skip_private && pip_index_private "${pip_bin%/bin/*}" && pip_all=true
+    # pip inspect says which packages came from a folder, git or a URL
+    # (direct_url, PEP 610) rather than an index.
+    if inspect=$("$pip_bin" inspect 2>/dev/null) && "$SENTRY_BIN_JQ" -e '.installed | type == "array"' >/dev/null 2>&1 <<<"$inspect"; then
+      while IFS=$'\t' read -r name version direct; do
+        [[ -n $name && -n $version ]] || continue
+        if [[ $pip_all == true || $direct == 1 ]] && hold; then continue; fi
+        packages+=("PyPI"$'\x1f'"$name"$'\x1f'"$version")
+      done < <("$SENTRY_BIN_JQ" -r '.installed[]? | [(.metadata.name // ""), (.metadata.version // ""),
+        (if .direct_url == null then 0 else 1 end)] | @tsv' <<<"$inspect" 2>/dev/null)
+    else
+      # An old pip can't say where its packages came from: send none of them.
+      while IFS=$'\t' read -r name version; do
+        [[ -n $name && -n $version ]] || continue
+        hold && continue
+        packages+=("PyPI"$'\x1f'"$name"$'\x1f'"$version")
+      done < <("$pip_bin" list --format=json 2>/dev/null |
+        "$SENTRY_BIN_JQ" -r '.[]? | [(.name // ""), (.version // "")] | @tsv' 2>/dev/null)
+    fi
   fi
 
   # --- npm -------------------------------------------------------------------
+  # npm_private_scopes PREFIX: the @scopes npm's settings send to a registry
+  # other than the public one, one per line, or "*" when every package may be
+  # private (another default registry, or a settings file that exists but
+  # can't be read). Files: the user's .npmrc, /etc/npmrc, and the
+  # installation's global and built-in npmrc under PREFIX.
+  npm_private_scopes() {
+    local f conf rc line scope reg=${npm_config_registry:-${NPM_CONFIG_REGISTRY:-}}
+    local public='^["'\'']?https://registry\.npmjs\.org/?["'\'']?[[:space:]]*$'
+    [[ -z $reg || $reg =~ $public ]] || { echo '*'; return; }
+    for f in "${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}" \
+        "${NPM_CONFIG_GLOBALCONFIG:-${npm_config_globalconfig:-}}" /etc/npmrc \
+        ${1:+"$1/etc/npmrc"} ${1:+"$1/lib/node_modules/npm/npmrc"}; do
+      conf=$(sentry_read_conf "$f"); rc=$?
+      (( rc == 2 )) && { echo '*'; return; }
+      (( rc == 0 )) || continue
+      while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*(@[^:[:space:]]+):registry[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+          scope=${BASH_REMATCH[1]}    # (the next =~ resets BASH_REMATCH)
+          [[ ${BASH_REMATCH[2]} =~ $public ]] || printf '%s\n' "$scope"
+        elif [[ $line =~ ^[[:space:]]*registry[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+          [[ ${BASH_REMATCH[1]} =~ $public ]] || { echo '*'; return; }
+        fi
+      done <<<"$conf"
+    done
+  }
+  # npm_private NAME RESOLVED SCOPES: true for a package that didn't come from
+  # the public registry (a folder or git install, another registry) or whose
+  # scope the user's settings send elsewhere.
+  npm_private() {
+    [[ $'\n'$3$'\n' == *$'\n*\n'* ]] && return 0
+    [[ -n $2 && ! $2 =~ ^https://registry\.npmjs\.org/ ]] && return 0
+    [[ $1 == @*/* && $'\n'$3$'\n' == *$'\n'"${1%%/*}"$'\n'* ]] && return 0
+    return 1
+  }
   if npm_bin=$(sentry_find_optional_bin "${SENTRY_TEST_NPM:-}" \
       /usr/bin/npm /usr/local/bin/npm); then
-    while IFS=$'\t' read -r name version; do
-      [[ -n $name && -n $version ]] && packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
-    done < <("$npm_bin" ls -g --depth=0 --json 2>/dev/null |
-      "$SENTRY_BIN_JQ" -r '(.dependencies // {}) | to_entries[]? | [.key, (.value.version // "")] | @tsv' 2>/dev/null)
+    npm_scopes=""; $skip_private && npm_scopes=$(npm_private_scopes "${npm_bin%/bin/*}")
+    while IFS=$'\t' read -r name version resolved; do
+      [[ -n $name && -n $version ]] || continue
+      if npm_private "$name" "$resolved" "$npm_scopes" && hold; then continue; fi
+      packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
+    done < <("$npm_bin" ls -g --depth=0 --json --long 2>/dev/null |
+      "$SENTRY_BIN_JQ" -r '(.dependencies // {}) | to_entries[]? | [.key, (.value.version // ""), (.value.resolved // "")] | @tsv' 2>/dev/null)
   fi
 
   # --- mise-managed Node and Python ------------------------------------------
   # mise keeps each runtime under the user's home, so the fixed paths above
   # miss it. Package metadata is read straight from disk; nothing in those
   # folders is run. Symlinked aliases ("latest", "26") are skipped so each
-  # real install is read once.
+  # real install is read once. A package folder that is a symlink is a folder
+  # install (npm link, npm i -g ./dir); a direct_url.json marks a pip install
+  # from a folder, git or a URL.
   mise_dir="${SENTRY_TEST_MISE_DIR:-$HOME/.local/share/mise/installs}"
   for d in "$mise_dir"/node/*/; do
     d=${d%/}
     [[ -d $d && ! -L $d ]] || continue
+    npm_scopes=""; $skip_private && npm_scopes=$(npm_private_scopes "$d")
     for pj in "$d"/lib/node_modules/*/package.json "$d"/lib/node_modules/@*/*/package.json; do
       [[ -f $pj ]] || continue
-      IFS=$'\t' read -r name version < <("$SENTRY_BIN_JQ" -r '[(.name // ""), (.version // "")] | @tsv' "$pj" 2>/dev/null)
-      [[ -n $name && -n $version ]] && packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
-      name="" version=""
+      IFS=$'\t' read -r name version resolved < <("$SENTRY_BIN_JQ" -r '[(.name // ""), (.version // ""), (._resolved // "")] | @tsv' "$pj" 2>/dev/null)
+      [[ -L ${pj%/package.json} ]] && resolved="file:"
+      if [[ -n $name && -n $version ]]; then
+        if ! { npm_private "$name" "$resolved" "$npm_scopes" && hold; }; then
+          packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
+        fi
+      fi
+      name="" version="" resolved=""
     done
   done
   for d in "$mise_dir"/python/*/; do
     d=${d%/}
     [[ -d $d && ! -L $d ]] || continue
+    pip_all=false; $skip_private && pip_index_private "$d" && pip_all=true
     for meta in "$d"/lib/python3*/site-packages/*.dist-info/METADATA; do
       [[ -f $meta ]] || continue
       name=$("$SENTRY_BIN_GREP" -m1 '^Name: ' "$meta") && name=${name#Name: }
       version=$("$SENTRY_BIN_GREP" -m1 '^Version: ' "$meta") && version=${version#Version: }
-      [[ -n $name && -n $version ]] && packages+=("PyPI"$'\x1f'"${name%$'\r'}"$'\x1f'"${version%$'\r'}")
+      [[ -n $name && -n $version ]] || continue
+      if [[ $pip_all == true || -e ${meta%/METADATA}/direct_url.json ]] && hold; then continue; fi
+      packages+=("PyPI"$'\x1f'"${name%$'\r'}"$'\x1f'"${version%$'\r'}")
     done
   done
 
   # --- cargo (crates.io) -------------------------------------------------------
+  # `cargo install --list` prints "name vX.Y.Z:" for a crates.io crate, and
+  # "name vX.Y.Z (SOURCE):" for one installed from a folder, git or another
+  # registry. Those are held back; their SOURCE (a local path) is never sent.
   if cargo_bin=$(sentry_find_optional_bin "${SENTRY_TEST_CARGO:-}" \
       "$HOME/.cargo/bin/cargo" /usr/bin/cargo); then
     while IFS= read -r line; do
-      if [[ $line =~ ^([A-Za-z0-9_.-]+)\ v([0-9][^:]*): ]]; then
+      if [[ $line =~ ^([A-Za-z0-9_-]+)\ v([0-9][0-9A-Za-z.+-]*):$ ]]; then
         packages+=("crates.io"$'\x1f'"${BASH_REMATCH[1]}"$'\x1f'"${BASH_REMATCH[2]}")
+      elif [[ $line =~ ^([A-Za-z0-9_-]+)\ v([0-9][0-9A-Za-z.+-]*)\ \(.*\):$ ]]; then
+        hold || packages+=("crates.io"$'\x1f'"${BASH_REMATCH[1]}"$'\x1f'"${BASH_REMATCH[2]}")
       fi
     done < <("$cargo_bin" install --list 2>/dev/null)
   fi
@@ -131,8 +231,7 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   # Private Go modules never leave the machine (unless SENTRY_SKIP_PRIVATE=0):
   # the same rule as binaudit-fetch, GOPRIVATE and the plugin's own patterns
   # included. If the check itself fails, the module is held back.
-  skipped_private=0
-  if [[ ${SENTRY_SKIP_PRIVATE:-1} != 0 && ${#packages[@]} -gt 0 ]]; then
+  if $skip_private && [[ ${#packages[@]} -gt 0 ]]; then
     sentry_go_private_setup "$HOME"
     kept=()
     for entry in "${packages[@]}"; do

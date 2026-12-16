@@ -230,6 +230,18 @@ sentry_go_glob_re() {
   done
   printf '^%s$' "$out"
 }
+# Prints settings file $1 line by line (CR stripped, a last line without a
+# newline included, symlinks followed). Returns 1 when there is no such file
+# and 2 when it exists but can't be read safely (not a regular file,
+# unreadable, over 1 MiB): callers treat 2 as "hold everything back".
+sentry_read_conf() {
+  local f=$1 line
+  [[ -n $f && ( -e $f || -L $f ) ]] || return 1
+  [[ -f $f && -r $f ]] || return 2
+  (( $("$SENTRY_BIN_STAT" -L -c %s "$f" 2>/dev/null || echo 2000000) <= 1048576 )) || return 2
+  { while IFS= read -r line || [[ -n $line ]]; do printf '%s\n' "${line%$'\r'}"; done <"$f"; } || return 2
+}
+
 # Reads Go settings file $1 the way Go does (cmd/go/internal/cfg): KEY=VALUE
 # lines, a last line without a newline included, symlinks followed. Adds its
 # private patterns to SENTRY_GO_PATTERNS and its GOROOT to SENTRY_GO_FILE_GOROOT.
