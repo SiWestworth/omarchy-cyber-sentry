@@ -1064,6 +1064,31 @@ t "osv-fetch: a private pattern Go can't read holds back every Go module" \
   jq -e '.ok == true and .skippedPrivate == 4' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[')"
 t "osv-fetch: with the option off, no module is held back" \
   jq -e '.ok == true and .skippedPrivate == 0' <<<"$(osv_go env SENTRY_SKIP_PRIVATE=0)"
+# Go's settings file is found the way Go finds it ($GOENV first), with no
+# test seam in the way; rules that exist but can't be read hold everything.
+osv_goenv() {
+  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT \
+    HOME="$env6/home2" XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
+    SENTRY_TEST_GOROOT="$env6/noroot" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
+}
+mkdir -p "$env6/home2" "$env6/alt"
+printf 'GOPRIVATE=git.corp.example,github.com/acme2' >"$env6/alt/go.env"   # no final newline, as Go allows
+t "osv-fetch: private rules in the file \$GOENV names are honoured" \
+  jq -e '.skippedPrivate == 3' <<<"$(osv_goenv GOENV="$env6/alt/go.env")"
+mkdir -p "$env6/xdg/go"; echo 'GOPRIVATE=git.corp.example' >"$env6/xdg/go/env"
+t "osv-fetch: without \$GOENV the file under an absolute \$XDG_CONFIG_HOME is read" \
+  jq -e '.skippedPrivate == 2' <<<"$(osv_goenv XDG_CONFIG_HOME="$env6/xdg")"
+t "osv-fetch: GOENV=off means no settings file, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV=off XDG_CONFIG_HOME="$env6/xdg")"
+cp "$env6/alt/go.env" "$env6/alt/locked.env"; chmod 000 "$env6/alt/locked.env"
+t "osv-fetch: a Go settings file that can't be read holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV="$env6/alt/locked.env")"
+chmod 600 "$env6/alt/locked.env"
+t "osv-fetch: a relative \$GOENV (depends on Go's working folder) holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=rel/go.env)"
+mkdir -p "$env6/goroot"; echo 'GOPRIVATE=github.com/acme2' >"$env6/goroot/go.env"
+t "osv-fetch: private rules in \$GOROOT/go.env are honoured" \
+  jq -e '.skippedPrivate == 2' <<<"$(osv_goenv GOROOT="$env6/goroot")"
 
 # mise-managed installs are read from disk; alias symlinks are not re-read.
 env5b=$(new_env)

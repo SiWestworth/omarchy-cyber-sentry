@@ -230,21 +230,57 @@ sentry_go_glob_re() {
   done
   printf '^%s$' "$out"
 }
-# Collects the private patterns (SENTRY_PRIVATE_PATTERNS, GOPRIVATE,
-# GONOSUMDB, GONOPROXY, from the environment and from Go's env file under home
-# folder $1) and sets SENTRY_GO_PATTERNS (raw, for cache fingerprints),
-# SENTRY_GO_GLOBS (JSON [{re, n}]) and SENTRY_GO_BAD_GLOB (true when a pattern
-# is one Go can't read: then every Go module counts as private).
+# Reads Go settings file $1 the way Go does (cmd/go/internal/cfg): KEY=VALUE
+# lines, a last line without a newline included, symlinks followed. Adds its
+# private patterns to SENTRY_GO_PATTERNS and its GOROOT to SENTRY_GO_FILE_GOROOT.
+# Returns 1 when the file exists but can't be read safely (not a regular
+# file, unreadable, or over 1 MiB): the caller then holds every module back.
+sentry_go_read_env_file() {
+  local file=$1 line key val
+  [[ -e $file || -L $file ]] || return 0           # no file, no rules
+  [[ -f $file && -r $file ]] || return 1
+  (( $("$SENTRY_BIN_STAT" -L -c %s "$file" 2>/dev/null || echo 2000000) <= 1048576 )) || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line == [A-Z]*=* ]] || continue
+    key=${line%%=*} val=${line#*=}
+    case $key in
+      GOPRIVATE|GONOSUMDB|GONOPROXY) SENTRY_GO_PATTERNS+=",${val//\"/}" ;;
+      GOROOT) SENTRY_GO_FILE_GOROOT=$val ;;
+    esac
+  done <"$file" || return 1
+}
+
+# Collects the private patterns and sets SENTRY_GO_PATTERNS (raw, for cache
+# fingerprints), SENTRY_GO_GLOBS (JSON [{re, n}]) and SENTRY_GO_BAD_GLOB (true
+# when the rules can't be read or used as Go would: then every Go module
+# counts as private). Sources, all added together, so a module private by
+# any of them stays private:
+#   - SENTRY_PRIVATE_PATTERNS, and GOPRIVATE / GONOSUMDB / GONOPROXY from the
+#     environment
+#   - Go's settings file, found as Go finds it: $GOENV ("off" = none), else
+#     $XDG_CONFIG_HOME/go/env when that is an absolute path (a relative one
+#     means Go reads no file), else $1/.config/go/env ($1 = home folder)
+#   - $GOROOT/go.env, the lower-priority defaults Go also reads ($GOROOT, or
+#     the settings file's GOROOT, or /usr/lib/go)
+# A $GOENV that is a relative path can't be found the way Go would (it
+# depends on Go's working folder), so it also holds everything back.
 sentry_go_private_setup() {
-  local home=$1 env_file k v g re n
-  env_file="${SENTRY_TEST_GO_ENV:-${XDG_CONFIG_HOME:-$home/.config}/go/env}"
+  local home=$1 env_file="" goroot g re n
   SENTRY_GO_PATTERNS="${SENTRY_PRIVATE_PATTERNS:-},${GOPRIVATE:-},${GONOSUMDB:-},${GONOPROXY:-}"
-  if [[ -f $env_file && ! -L $env_file ]]; then
-    while IFS='=' read -r k v; do
-      [[ $k =~ ^(GOPRIVATE|GONOSUMDB|GONOPROXY)$ ]] && SENTRY_GO_PATTERNS+=",${v//\"/}"
-    done <"$env_file"
-  fi
   SENTRY_GO_GLOBS='[]' SENTRY_GO_BAD_GLOB=false
+  if [[ -n ${SENTRY_TEST_GO_ENV:-} ]]; then env_file=$SENTRY_TEST_GO_ENV      # test seam
+  elif [[ ${GOENV:-} == off ]]; then env_file=""
+  elif [[ -n ${GOENV:-} ]]; then
+    [[ $GOENV == /* ]] && env_file=$GOENV || SENTRY_GO_BAD_GLOB=true
+  elif [[ -n ${XDG_CONFIG_HOME:-} ]]; then
+    [[ $XDG_CONFIG_HOME == /* ]] && env_file=$XDG_CONFIG_HOME/go/env
+  elif [[ -n $home ]]; then env_file=$home/.config/go/env
+  fi
+  SENTRY_GO_FILE_GOROOT=""
+  if [[ -n $env_file ]]; then sentry_go_read_env_file "$env_file" || SENTRY_GO_BAD_GLOB=true; fi
+  goroot=${GOROOT:-${SENTRY_GO_FILE_GOROOT:-${SENTRY_TEST_GOROOT:-/usr/lib/go}}}
+  if [[ $goroot == /* ]]; then sentry_go_read_env_file "$goroot/go.env" || SENTRY_GO_BAD_GLOB=true; fi
   local -a list; IFS=',' read -ra list <<<"$SENTRY_GO_PATTERNS"
   for g in "${list[@]}"; do
     g=${g#"${g%%[![:space:]]*}"}; g=${g%"${g##*[![:space:]]}"}; g=${g%/}

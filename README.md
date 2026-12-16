@@ -236,10 +236,14 @@ against OSV.dev, like the pip/npm checks. Private Go modules are never sent
 (setting on by default; OSV.dev has no advisories for them anyway):
 
 - modules matching `GOPRIVATE`, `GONOSUMDB` or `GONOPROXY`, from your
-  environment or `~/.config/go/env` (what `go env -w` writes), matched the
-  way Go matches them (`[a-z]` classes, `\` escapes and a trailing `/`
-  included). A pattern Go can't read holds back every Go module, so a typo
-  never sends what it was meant to hide
+  environment, from Go's settings file (what `go env -w` writes, found the
+  way Go finds it: `$GOENV`, else `~/.config/go/env`) and from
+  `$GOROOT/go.env`, matched the way Go matches them (`[a-z]` classes, `\`
+  escapes and a trailing `/` included). A pattern Go can't read, or a
+  settings file that exists but can't be read, holds back every Go module,
+  so a mistake never sends what it was meant to hide. The bar doesn't see
+  variables set only in your shell's startup file (`~/.bashrc`): set
+  `GOPRIVATE` with `go env -w`, or in the plugin's own setting below
 - modules matching the plugin's own *Extra private Go modules* setting
   (same comma-separated globs, e.g. `github.com/mycorp/*,*.corp.example`)
 - names that can't be public: no dot in the first part (`mytool/cmd`), an
