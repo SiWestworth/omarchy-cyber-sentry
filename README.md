@@ -68,8 +68,31 @@ ones.
 The **Dev** tab scans whichever of pip, npm, cargo, and Go are actually
 present on this machine — each is independently optional, nothing errors if
 you don't have all four — and queries [OSV.dev](https://osv.dev) for each
-globally-installed package (`pip list`, `npm ls -g`, `cargo install --list`,
-and the module info embedded in binaries under `~/go/bin`). Node and Python installed through mise are scanned too. This is
+globally-installed package (`pip inspect`, `npm ls -g`, `cargo install --list`,
+and the module info embedded in binaries under `~/go/bin`). Node and Python installed through mise are scanned too.
+
+Only packages that come from the public registries are sent (setting on by
+default). These stay on your machine:
+
+- packages installed from a folder, a git repository or a URL: `cargo
+  install --path` or `--git`, `npm i -g ./dir` or `npm link`, and pip
+  installs that record a `direct_url` (`pip install ./dir`, `git+https://…`);
+  a local path is never sent, even with the setting off
+- npm packages resolved from another registry, and `@scopes` your `.npmrc`
+  sends to another registry
+- every npm package when npm's default registry is changed, and every pip
+  package when pip is set to another or an extra index (`index-url`,
+  `extra-index-url`, `find-links`), since any of them could then be private
+- every package of an ecosystem whose settings file (`.npmrc`, `pip.conf`)
+  exists but can't be read
+- private Go modules in `~/go/bin`, by the same rule as below
+
+One case can't be told apart: npm records nothing about where a global
+package came from when it was installed from a registry or a `.tgz` file,
+so a package installed from a private tarball without a scope looks public.
+Give such packages a scope mapped in `.npmrc`, or turn off the OSV.dev check.
+
+This is
 deliberately scoped to *global* installs only, not arbitrary project
 directories, so it needs zero configuration and stays fast. Note this is a
 genuinely separate coverage area from the rest of the panel: OSV.dev has no
@@ -236,10 +259,14 @@ against OSV.dev, like the pip/npm checks. Private Go modules are never sent
 (setting on by default; OSV.dev has no advisories for them anyway):
 
 - modules matching `GOPRIVATE`, `GONOSUMDB` or `GONOPROXY`, from your
-  environment or `~/.config/go/env` (what `go env -w` writes), matched the
-  way Go matches them (`[a-z]` classes, `\` escapes and a trailing `/`
-  included). A pattern Go can't read holds back every Go module, so a typo
-  never sends what it was meant to hide
+  environment, from Go's settings file (what `go env -w` writes, found the
+  way Go finds it: `$GOENV`, else `~/.config/go/env`) and from
+  `$GOROOT/go.env`, matched the way Go matches them (`[a-z]` classes, `\`
+  escapes and a trailing `/` included). A pattern Go can't read, or a
+  settings file that exists but can't be read, holds back every Go module,
+  so a mistake never sends what it was meant to hide. The bar doesn't see
+  variables set only in your shell's startup file (`~/.bashrc`): set
+  `GOPRIVATE` with `go env -w`, or in the plugin's own setting below
 - modules matching the plugin's own *Extra private Go modules* setting
   (same comma-separated globs, e.g. `github.com/mycorp/*,*.corp.example`)
 - names that can't be public: no dot in the first part (`mytool/cmd`), an
@@ -554,7 +581,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Check extensions | on | Toggle the editor and browser extension checks |
 | Check AUR build scripts | on | Toggle the AUR build/install script check |
 | Check Go and Rust programs | on | Toggle the built-in library check for Go/Rust programs |
-| Never send private Go module names | on | Leave private Go modules out of the OSV.dev check (see above) |
+| Never send private package names | on | Leave private Go modules and non-public pip/npm/cargo packages out of the OSV.dev checks (see above) |
 | Extra private Go modules | (empty) | GOPRIVATE-style globs for modules to keep private |
 | Use govulncheck | on | When govulncheck is installed, leave out Go advisories whose code isn't built into the program |
 | List reachable services | on | Toggle the reachable-services list with sandbox scores |

@@ -1064,6 +1064,86 @@ t "osv-fetch: a private pattern Go can't read holds back every Go module" \
   jq -e '.ok == true and .skippedPrivate == 4' <<<"$(osv_go env SENTRY_PRIVATE_PATTERNS='github.com/acme[')"
 t "osv-fetch: with the option off, no module is held back" \
   jq -e '.ok == true and .skippedPrivate == 0' <<<"$(osv_go env SENTRY_SKIP_PRIVATE=0)"
+# Go's settings file is found the way Go finds it ($GOENV first), with no
+# test seam in the way; rules that exist but can't be read hold everything.
+osv_goenv() {
+  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT \
+    HOME="$env6/home2" XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
+    SENTRY_TEST_GOROOT="$env6/noroot" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
+}
+mkdir -p "$env6/home2" "$env6/alt"
+printf 'GOPRIVATE=git.corp.example,github.com/acme2' >"$env6/alt/go.env"   # no final newline, as Go allows
+t "osv-fetch: private rules in the file \$GOENV names are honoured" \
+  jq -e '.skippedPrivate == 3' <<<"$(osv_goenv GOENV="$env6/alt/go.env")"
+mkdir -p "$env6/xdg/go"; echo 'GOPRIVATE=git.corp.example' >"$env6/xdg/go/env"
+t "osv-fetch: without \$GOENV the file under an absolute \$XDG_CONFIG_HOME is read" \
+  jq -e '.skippedPrivate == 2' <<<"$(osv_goenv XDG_CONFIG_HOME="$env6/xdg")"
+t "osv-fetch: GOENV=off means no settings file, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV=off XDG_CONFIG_HOME="$env6/xdg")"
+cp "$env6/alt/go.env" "$env6/alt/locked.env"; chmod 000 "$env6/alt/locked.env"
+t "osv-fetch: a Go settings file that can't be read holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV="$env6/alt/locked.env")"
+chmod 600 "$env6/alt/locked.env"
+t "osv-fetch: a relative \$GOENV (depends on Go's working folder) holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=rel/go.env)"
+mkdir -p "$env6/goroot"; echo 'GOPRIVATE=github.com/acme2' >"$env6/goroot/go.env"
+t "osv-fetch: private rules in \$GOROOT/go.env are honoured" \
+  jq -e '.skippedPrivate == 2' <<<"$(osv_goenv GOROOT="$env6/goroot")"
+
+# pip, npm and cargo: only packages from the public registries are sent.
+# The fakes print the real formats (cargo 1.100, npm 11, pip 26).
+env7=$(new_env)
+mkdir -p "$env7/cache/omarchy-cyber-sentry" "$env7/home" "$env7/bin"
+cat >"$env7/bin/cargo" <<'EOF'
+#!/bin/bash
+printf '%s\n' 'ripgrep v14.1.1:' '    rg' 'mytool v0.1.0 (/home/me/src/mytool):' '    mytool' \
+  'gittool v0.1.0 (https://git.corp.example/gittool#9caaac80):' '    gittool'
+EOF
+cat >"$env7/bin/npm" <<'EOF'
+#!/bin/bash
+echo '{"dependencies":{"is-number":{"version":"7.0.0"},"@corp/tool":{"version":"1.0.0","resolved":"file:../../src/tool"},
+  "@acme/lib":{"version":"3.0.0"},"leftpad":{"version":"1.3.0","resolved":"https://npm.corp.example/leftpad/-/leftpad-1.3.0.tgz"}}}'
+EOF
+cat >"$env7/bin/pip" <<'EOF'
+#!/bin/bash
+[[ $1 == inspect ]] && echo '{"installed":[{"metadata":{"name":"requests","version":"2.32.0"},"direct_url":null},
+  {"metadata":{"name":"corptool","version":"1.0.0"},"direct_url":{"url":"file:///home/me/corptool","dir_info":{}}}]}'
+EOF
+chmod +x "$env7/bin"/*
+printf '@acme:registry=https://npm.acme.example/\n' >"$env7/home/.npmrc"
+osv_pkgs() {
+  env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS -u PIP_CONFIG_FILE -u npm_config_registry -u NPM_CONFIG_REGISTRY \
+    -u NPM_CONFIG_USERCONFIG -u npm_config_userconfig -u XDG_CONFIG_HOME \
+    HOME="$env7/home" XDG_RUNTIME_DIR="$env7/cache" SENTRY_TEST_CARGO="$env7/bin/cargo" SENTRY_TEST_NPM="$env7/bin/npm" \
+    SENTRY_TEST_PIP="$env7/bin/pip" SENTRY_TEST_GO=/nonexistent SENTRY_TEST_MISE_DIR=/nonexistent SENTRY_OSV_MAX_PACKAGES=0 \
+    "$@" ./osv-fetch --force 2>/dev/null
+}
+t "osv-fetch: path and git cargo installs, folder and other-registry npm installs, a .npmrc scope and a pip folder install are not sent" \
+  jq -e '.ok == true and .skippedPrivate == 6' <<<"$(osv_pkgs)"
+t "osv-fetch: with the option off, nothing is held back" \
+  jq -e '.skippedPrivate == 0' <<<"$(osv_pkgs SENTRY_SKIP_PRIVATE=0)"
+t "osv-fetch: pip set to another index holds back every pip package" \
+  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs PIP_INDEX_URL=https://pypi.corp.example/simple)"
+printf '[global]\nextra-index-url = https://pypi.corp.example/simple\n' >"$env7/home/pip.conf"
+t "osv-fetch: a pip.conf extra index holds back every pip package" \
+  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs PIP_CONFIG_FILE="$env7/home/pip.conf")"
+t "osv-fetch: npm set to another default registry holds back every npm package" \
+  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs npm_config_registry=https://npm.corp.example/)"
+chmod 000 "$env7/home/.npmrc"
+t "osv-fetch: an npm settings file that can't be read holds back every npm package" \
+  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs)"
+chmod 600 "$env7/home/.npmrc"
+# A local path in a cargo source is never part of what is sent, even with
+# the option off: check what the request would carry.
+mkdir -p "$env7/net"
+printf '#!/bin/bash\nwhile (( $# )); do [[ $1 == -d ]] && { printf "%%s\\n" "$2" >>"%s/net/sent.log"; shift; }; shift; done\necho "{}"\n' "$env7" >"$env7/net/curl"
+chmod +x "$env7/net/curl"
+sed "s|^readonly SENTRY_BIN_CURL=/usr/bin/curl|readonly SENTRY_BIN_CURL=$env7/net/curl|" _sentry-lib.sh >"$env7/net/_sentry-lib.sh"
+cp osv-fetch "$env7/net/osv-fetch"
+(cd "$env7/net" && env HOME="$env7/home" XDG_RUNTIME_DIR="$env7/cache" SENTRY_TEST_CARGO="$env7/bin/cargo" SENTRY_TEST_NPM=/nonexistent \
+  SENTRY_TEST_PIP=/nonexistent SENTRY_TEST_GO=/nonexistent SENTRY_TEST_MISE_DIR=/nonexistent SENTRY_SKIP_PRIVATE=0 ./osv-fetch --force >/dev/null 2>&1)
+t "osv-fetch: a cargo install's local path is never sent, even with the option off" \
+  bash -c "grep -q '\"mytool\"' '$env7/net/sent.log' && ! grep -q '/home/me' '$env7/net/sent.log' && grep -q '\"version\":\"0.1.0\"' '$env7/net/sent.log'"
 
 # mise-managed installs are read from disk; alias symlinks are not re-read.
 env5b=$(new_env)

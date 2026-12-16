@@ -23,8 +23,9 @@
 # against OSV.dev in one batch, the same service osv-fetch uses. Private Go
 # modules are left out first (unless SENTRY_SKIP_PRIVATE=0), so their names
 # never leave the machine; OSV.dev has no advisories for them anyway:
-#   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment
-#     or ~/.config/go/env (what `go env -w` writes), with Go's own matching
+#   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment,
+#     Go's settings file (found as Go finds it: $GOENV first) and
+#     $GOROOT/go.env, with Go's own matching (see _sentry-lib.sh)
 #   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
 #     All patterns are read exactly as Go reads them ([a-z] classes, \ escapes,
 #     a trailing /); one Go can't read holds back every Go module instead.

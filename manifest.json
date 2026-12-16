@@ -172,7 +172,7 @@
       {
         "key": "binauditSkipPrivate",
         "type": "boolean",
-        "label": "Never send private Go module names to OSV.dev (GOPRIVATE, local names, private hosts)",
+        "label": "Never send private package names to OSV.dev (GOPRIVATE, private registries, folder and git installs)",
         "defaultValue": true
       },
       {
