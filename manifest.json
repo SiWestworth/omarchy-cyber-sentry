@@ -179,7 +179,7 @@
       {
         "key": "osvSendUnconfirmed",
         "type": "boolean",
-        "label": "Also send npm and pip packages whose registry can't be confirmed to OSV.dev (npm and pip don't record where a global package came from)",
+        "label": "Also send packages whose public origin can't be confirmed to OSV.dev (npm and pip packages, and Go programs not installed with go install module@version)",
         "defaultValue": false
       },
       {

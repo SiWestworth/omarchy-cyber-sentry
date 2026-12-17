@@ -22,9 +22,11 @@
 #
 # npm and pip don't record which registry a global package came from, so a
 # package without a public-registry record (npm "resolved", pip has none) is
-# not sent either: it may have come from a private registry. Those are
-# counted in skippedUnconfirmed; SENTRY_OSV_UNCONFIRMED=1 sends them anyway
-# (packages known to be private are still held back).
+# not sent either: it may have come from a private registry. Nor is a Go
+# program built from a checkout rather than by `go install module@version`
+# (see below). Those are counted in skippedUnconfirmed;
+# SENTRY_OSV_UNCONFIRMED=1 sends them anyway (packages known to be private
+# are still held back).
 #
 # Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"skippedUnconfirmed":N,"findings":[...]}
 # or {"ok":false,"error":"..."} — exiting 0 either way.
@@ -244,11 +246,20 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
     if [[ -d $go_bin_dir ]]; then
       for f in "$go_bin_dir"/*; do
         [[ -f $f && -x $f ]] || continue
-        modline=$("$go_bin" version -m "$f" 2>/dev/null | "$SENTRY_BIN_GREP" -m1 $'^\tmod\t')
+        info=$("$go_bin" version -m "$f" 2>/dev/null)
+        modline=$("$SENTRY_BIN_GREP" -m1 $'^\tmod\t' <<<"$info")
         [[ -n $modline ]] || continue
         mod=$(printf '%s' "$modline" | "$SENTRY_BIN_CUT" -f3)
         ver=$(printf '%s' "$modline" | "$SENTRY_BIN_CUT" -f4)
-        [[ -n $mod && -n $ver ]] && packages+=("Go"$'\x1f'"$mod"$'\x1f'"$ver")
+        sum=$(printf '%s' "$modline" | "$SENTRY_BIN_CUT" -f5)
+        # `go install module@version` downloads the module through the public
+        # checksum database and records its checksum (h1:) and no VCS
+        # details. A program built from a checkout (build vcs=…) records
+        # neither, and its go.sum may name private modules that were never
+        # checked: its origin is unconfirmed ("GoU" until the filter below).
+        eco=Go
+        [[ $sum == h1:* ]] && ! "$SENTRY_BIN_GREP" -q $'^\tbuild\tvcs=' <<<"$info" || eco=GoU
+        [[ -n $mod && -n $ver ]] && packages+=("$eco"$'\x1f'"$mod"$'\x1f'"$ver")
       done
     fi
   fi
@@ -261,7 +272,7 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
     kept=()
     for entry in "${packages[@]}"; do
       IFS=$'\x1f' read -r eco name _ <<<"$entry"
-      if [[ $eco == Go ]]; then
+      if [[ $eco == Go || $eco == GoU ]]; then
         priv=$("$SENTRY_BIN_JQ" -n --arg m "$name" --argjson globs "$SENTRY_GO_GLOBS" \
           --argjson bad "$SENTRY_GO_BAD_GLOB" "$SENTRY_JQ_GO_PRIVATE"' $m | go_private' 2>/dev/null)
         [[ $priv == false ]] || { skipped_private=$((skipped_private + 1)); continue; }
@@ -270,6 +281,16 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
     done
     packages=("${kept[@]}")
   fi
+  # Go programs of unconfirmed origin: held back like npm and pip packages.
+  kept=()
+  for entry in ${packages[@]+"${packages[@]}"}; do
+    if [[ $entry == GoU$'\x1f'* ]]; then
+      unconfirmed && continue
+      entry=Go${entry#GoU}
+    fi
+    kept+=("$entry")
+  done
+  packages=(${kept[@]+"${kept[@]}"})
 
   # Dedupe (ecosystem+name+version) and cap.
   if [[ ${#packages[@]} -gt 0 ]]; then
