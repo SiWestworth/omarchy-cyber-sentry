@@ -85,7 +85,8 @@
       "notifyOnPrograms": true,
       "binauditSkipPrivate": true,
       "binauditGovulncheck": true,
-      "binauditPrivatePatterns": ""
+      "binauditPrivatePatterns": "",
+      "osvSendUnconfirmed": false
     },
     "schema": [
       {
@@ -174,6 +175,12 @@
         "type": "boolean",
         "label": "Never send private package names to OSV.dev (GOPRIVATE, private registries, folder and git installs)",
         "defaultValue": true
+      },
+      {
+        "key": "osvSendUnconfirmed",
+        "type": "boolean",
+        "label": "Also send npm and pip packages whose registry can't be confirmed to OSV.dev (npm and pip don't record where a global package came from)",
+        "defaultValue": false
       },
       {
         "key": "binauditGovulncheck",

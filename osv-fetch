@@ -20,7 +20,13 @@
 # names; the rule is in _sentry-lib.sh) are never sent unless
 # SENTRY_SKIP_PRIVATE=0, and are counted in skippedPrivate.
 #
-# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"findings":[...]}
+# npm and pip don't record which registry a global package came from, so a
+# package without a public-registry record (npm "resolved", pip has none) is
+# not sent either: it may have come from a private registry. Those are
+# counted in skippedUnconfirmed; SENTRY_OSV_UNCONFIRMED=1 sends them anyway
+# (packages known to be private are still held back).
+#
+# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"skippedUnconfirmed":N,"findings":[...]}
 # or {"ok":false,"error":"..."} — exiting 0 either way.
 
 set -uo pipefail
@@ -62,6 +68,16 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   skipped_private=0
   # True (and counted) when a package must not be sent.
   hold() { $skip_private || return 1; skipped_private=$((skipped_private + 1)); return 0; }
+  # True (and counted) for a package whose public origin can't be confirmed,
+  # unless the user chose to send those.
+  send_unconfirmed=false; [[ ${SENTRY_OSV_UNCONFIRMED:-0} == 1 ]] && send_unconfirmed=true
+  skipped_unconfirmed=0
+  unconfirmed() {
+    $skip_private && ! $send_unconfirmed || return 1
+    skipped_unconfirmed=$((skipped_unconfirmed + 1)); return 0
+  }
+  # npm_confirmed RESOLVED: true when npm recorded the public registry.
+  npm_confirmed() { [[ $1 =~ ^https://registry\.npmjs\.org/ ]]; }
 
   # --- pip (PyPI) ------------------------------------------------------------
   # pip_index_private PREFIX: true when pip is set to install from anywhere but
@@ -96,6 +112,8 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
       while IFS=$'\t' read -r name version direct; do
         [[ -n $name && -n $version ]] || continue
         if [[ $pip_all == true || $direct == 1 ]] && hold; then continue; fi
+        # pip records no index for the rest: PyPI can't be confirmed.
+        [[ $pip_all == true || $direct == 1 ]] || ! unconfirmed || continue
         packages+=("PyPI"$'\x1f'"$name"$'\x1f'"$version")
       done < <("$SENTRY_BIN_JQ" -r '.installed[]? | [(.metadata.name // ""), (.metadata.version // ""),
         (if .direct_url == null then 0 else 1 end)] | @tsv' <<<"$inspect" 2>/dev/null)
@@ -151,6 +169,7 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
     while IFS=$'\t' read -r name version resolved; do
       [[ -n $name && -n $version ]] || continue
       if npm_private "$name" "$resolved" "$npm_scopes" && hold; then continue; fi
+      npm_private "$name" "$resolved" "$npm_scopes" || npm_confirmed "$resolved" || ! unconfirmed || continue
       packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
     done < <("$npm_bin" ls -g --depth=0 --json --long 2>/dev/null |
       "$SENTRY_BIN_JQ" -r '(.dependencies // {}) | to_entries[]? | [.key, (.value.version // ""), (.value.resolved // "")] | @tsv' 2>/dev/null)
@@ -173,7 +192,9 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
       IFS=$'\t' read -r name version resolved < <("$SENTRY_BIN_JQ" -r '[(.name // ""), (.version // ""), (._resolved // "")] | @tsv' "$pj" 2>/dev/null)
       [[ -L ${pj%/package.json} ]] && resolved="file:"
       if [[ -n $name && -n $version ]]; then
-        if ! { npm_private "$name" "$resolved" "$npm_scopes" && hold; }; then
+        if npm_private "$name" "$resolved" "$npm_scopes"; then
+          hold || packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
+        elif npm_confirmed "$resolved" || ! unconfirmed; then
           packages+=("npm"$'\x1f'"$name"$'\x1f'"$version")
         fi
       fi
@@ -189,7 +210,11 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
       name=$("$SENTRY_BIN_GREP" -m1 '^Name: ' "$meta") && name=${name#Name: }
       version=$("$SENTRY_BIN_GREP" -m1 '^Version: ' "$meta") && version=${version#Version: }
       [[ -n $name && -n $version ]] || continue
-      if [[ $pip_all == true || -e ${meta%/METADATA}/direct_url.json ]] && hold; then continue; fi
+      if [[ $pip_all == true || -e ${meta%/METADATA}/direct_url.json ]]; then
+        hold && continue
+      else
+        unconfirmed && continue
+      fi
       packages+=("PyPI"$'\x1f'"${name%$'\r'}"$'\x1f'"${version%$'\r'}")
     done
   done
@@ -307,8 +332,8 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   [[ -n $all ]] || all="[]"
 
   printf '%s' "$all" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
-    --argjson scanned "$scanned" --argjson failed "$failed" --argjson skipped "$skipped_private" \
-    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, skippedPrivate:$skipped, findings:.}' > "$tmp" 2>/dev/null
+    --argjson scanned "$scanned" --argjson failed "$failed" --argjson skipped "$skipped_private" --argjson unconf "$skipped_unconfirmed" \
+    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, skippedPrivate:$skipped, skippedUnconfirmed:$unconf, findings:.}' > "$tmp" 2>/dev/null
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
   # A partial scan is shown now but retried at the next refresh.
