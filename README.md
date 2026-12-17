@@ -271,6 +271,10 @@ against OSV.dev, like the pip/npm checks. Private Go modules are never sent
   so a mistake never sends what it was meant to hide. The bar doesn't see
   variables set only in your shell's startup file (`~/.bashrc`): set
   `GOPRIVATE` with `go env -w`, or in the plugin's own setting below
+- every Go module when `GOSUMDB` is `off` or points to another checksum
+  database (read from the same places, the way Go reads it). Go checks each
+  module it downloads against the public database, which knows only public
+  modules; without that check, any module could be private
 - modules matching the plugin's own *Extra private Go modules* setting
   (same comma-separated globs, e.g. `github.com/mycorp/*,*.corp.example`)
 - names that can't be public: no dot in the first part (`mytool/cmd`), an

@@ -26,6 +26,8 @@
 #   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment,
 #     Go's settings file (found as Go finds it: $GOENV first) and
 #     $GOROOT/go.env, with Go's own matching (see _sentry-lib.sh)
+#   - every Go module when GOSUMDB is "off" or another checksum database
+#     (then any module could be private; see _sentry-lib.sh)
 #   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
 #     All patterns are read exactly as Go reads them ([a-z] classes, \ escapes,
 #     a trailing /); one Go can't read holds back every Go module instead.
@@ -77,7 +79,7 @@ force=false; [[ ${1:-} == --force ]] && force=true
 # --- which Go modules count as private -----------------------------------------------
 skip_private=true; [[ ${SENTRY_SKIP_PRIVATE:-1} == 0 ]] && skip_private=false
 sentry_go_private_setup "$H"
-patterns=$SENTRY_GO_PATTERNS
+patterns="$SENTRY_GO_PATTERNS|sumdb=$SENTRY_GO_SUMDB"
 # govulncheck, when installed, tells which Go advisories' code is really in a
 # program. It downloads the public Go vulnerability index and fetches
 # advisories by ID; it does not send module names anywhere.

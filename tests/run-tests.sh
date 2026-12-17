@@ -1069,7 +1069,7 @@ t "osv-fetch: with the option off, no module is held back" \
 # Go's settings file is found the way Go finds it ($GOENV first), with no
 # test seam in the way; rules that exist but can't be read hold everything.
 osv_goenv() {
-  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT \
+  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT -u GOSUMDB \
     HOME="$env6/home2" XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
     SENTRY_TEST_GOROOT="$env6/noroot" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
 }
@@ -1091,6 +1091,28 @@ t "osv-fetch: a relative \$GOENV (depends on Go's working folder) holds every Go
 mkdir -p "$env6/goroot"; echo 'GOPRIVATE=github.com/acme2' >"$env6/goroot/go.env"
 t "osv-fetch: private rules in \$GOROOT/go.env are honoured" \
   jq -e '.skippedPrivate == 2' <<<"$(osv_goenv GOROOT="$env6/goroot")"
+# Without the public checksum database any module could be private: GOSUMDB
+# is resolved as Go resolves it (checked against go env GOSUMDB, Go 1.26).
+t "osv-fetch: GOSUMDB=off holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOSUMDB=off)"
+t "osv-fetch: another checksum database holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOSUMDB=sum.corp.example)"
+t "osv-fetch: sum.golang.org through a mirror URL is still the public database" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV=off GOSUMDB='sum.golang.org https://goproxy.example/sumdb/sum.golang.org')"
+printf 'GOSUMDB=off\n' >"$env6/alt/sumoff.env"
+t "osv-fetch: GOSUMDB=off in the user's Go settings file holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV="$env6/alt/sumoff.env")"
+printf 'GOSUMDB=off\nGOSUMDB=sum.golang.org\n' >"$env6/alt/sumlast.env"
+t "osv-fetch: in a Go settings file the last GOSUMDB wins, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumlast.env")"
+mkdir -p "$env6/rootoff"; echo 'GOSUMDB=off' >"$env6/rootoff/go.env"
+t "osv-fetch: GOSUMDB=off in \$GOROOT/go.env holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOROOT="$env6/rootoff")"
+printf 'GOSUMDB=sum.golang.org\n' >"$env6/alt/sumpub.env"
+t "osv-fetch: the user's file overrides \$GOROOT/go.env, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumpub.env" GOROOT="$env6/rootoff")"
+t "osv-fetch: a set GOSUMDB in the environment overrides the files" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumoff.env" GOSUMDB=sum.golang.org)"
 
 # pip, npm and cargo: only packages from the public registries are sent.
 # The fakes print the real formats (cargo 1.100, npm 11, pip 26).
@@ -1526,6 +1548,12 @@ t "binaudit-fetch: Go programs too old to read are listed, not silently dropped"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
 t "binaudit-fetch: turning the option off sends every module (and the cached result is not reused)" bash -c "grep -q 'git.corp.example' '$envb/body.log'"
+env -u GOSUMDB bash -c "$(declare -f run_bin); run_bin" _ >/dev/null
+: >"$envb/body.log"
+GOSUMDB=off SENTRY_TEST_GO_ENV="$envb/home/.config/go/env" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
+  SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
+t "binaudit-fetch: GOSUMDB=off keeps every Go module back (and the cached result is not reused)" \
+  bash -c "jq -e '([.queries[] | select(.package.ecosystem == \"Go\") | .package.name] | unique == [\"stdlib\"])' '$envb/body.log'"
 # Private patterns are read the way Go reads them (path.Match): classes
 # and a trailing "/" work, and a pattern Go can't read holds every module back.
 bin_pats() { : >"$envb/body.log"; SENTRY_PRIVATE_PATTERNS="$1" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
