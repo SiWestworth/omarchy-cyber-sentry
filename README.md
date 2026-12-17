@@ -78,10 +78,12 @@ by default). These stay on your machine:
   and pip don't record which registry a global package was downloaded from,
   so a package without npm's public-registry record, and every pip package
   without a `direct_url`, could have come from a private registry. In
-  practice this means most npm and pip global packages are not checked. To
-  check them anyway, turn on "Also send npm and pip packages whose registry
-  can't be confirmed"; the rules below still apply then. cargo records the
-  registry of each crate, and crates.io crates are sent.
+  practice this means most npm and pip global packages are not checked. Go
+  programs in `~/go/bin` not installed with `go install module@version` are
+  held back the same way (see the program check below). To check them
+  anyway, turn on "Also send packages whose public origin can't be
+  confirmed"; the rules below still apply then. cargo records the registry
+  of each crate, and crates.io crates are sent.
 
 - packages installed from a folder, a git repository or a URL: `cargo
   install --path` or `--git`, `npm i -g ./dir` or `npm link`, and pip
@@ -271,6 +273,20 @@ against OSV.dev, like the pip/npm checks. Private Go modules are never sent
   so a mistake never sends what it was meant to hide. The bar doesn't see
   variables set only in your shell's startup file (`~/.bashrc`): set
   `GOPRIVATE` with `go env -w`, or in the plugin's own setting below
+- every module of a Go program not installed with `go install
+  module@version`, unless another program that was contains it too. Only
+  that kind of install records a checksum and no checkout details, so only
+  then did Go check its modules against the public database. A program built
+  from a checkout (a local build, and most release downloads) may carry
+  private modules from its `go.sum` that were never checked, whatever
+  `GOPRIVATE` says. In practice most Go programs' modules are not checked by
+  default; the Go version itself always is. The "Also send packages whose
+  public origin can't be confirmed" setting sends them, with the other rules
+  here still applied
+- every Go module when `GOSUMDB` is `off` or points to another checksum
+  database (read from the same places, the way Go reads it). Go checks each
+  module it downloads against the public database, which knows only public
+  modules; without that check, any module could be private
 - modules matching the plugin's own *Extra private Go modules* setting
   (same comma-separated globs, e.g. `github.com/mycorp/*,*.corp.example`)
 - names that can't be public: no dot in the first part (`mytool/cmd`), an
@@ -586,7 +602,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Check AUR build scripts | on | Toggle the AUR build/install script check |
 | Check Go and Rust programs | on | Toggle the built-in library check for Go/Rust programs |
 | Never send private package names | on | Leave private Go modules and non-public pip/npm/cargo packages out of the OSV.dev checks (see above) |
-| Also send npm and pip packages whose registry can't be confirmed | off | Check npm and pip global packages on OSV.dev even though npm and pip don't record where they came from (see above) |
+| Also send packages whose public origin can't be confirmed | off | Check npm and pip global packages, and the modules of Go programs not installed with `go install module@version`, on OSV.dev even though where they came from isn't recorded (see above) |
 | Extra private Go modules | (empty) | GOPRIVATE-style globs for modules to keep private |
 | Use govulncheck | on | When govulncheck is installed, leave out Go advisories whose code isn't built into the program |
 | List reachable services | on | Toggle the reachable-services list with sandbox scores |

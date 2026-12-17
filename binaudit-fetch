@@ -26,6 +26,8 @@
 #   - modules matching GOPRIVATE / GONOSUMDB / GONOPROXY, from the environment,
 #     Go's settings file (found as Go finds it: $GOENV first) and
 #     $GOROOT/go.env, with Go's own matching (see _sentry-lib.sh)
+#   - every Go module when GOSUMDB is "off" or another checksum database
+#     (then any module could be private; see _sentry-lib.sh)
 #   - modules matching SENTRY_PRIVATE_PATTERNS (same comma-separated globs)
 #     All patterns are read exactly as Go reads them ([a-z] classes, \ escapes,
 #     a trailing /); one Go can't read holds back every Go module instead.
@@ -76,8 +78,14 @@ force=false; [[ ${1:-} == --force ]] && force=true
 
 # --- which Go modules count as private -----------------------------------------------
 skip_private=true; [[ ${SENTRY_SKIP_PRIVATE:-1} == 0 ]] && skip_private=false
+# Go programs not installed with `go install module@version` (built from a
+# checkout: a release download, a local build) can carry private modules that
+# no checksum database ever saw. Their modules are held back unless the user
+# chose to send those (SENTRY_OSV_UNCONFIRMED=1) or turned privacy off.
+hold_unconfirmed=false
+$skip_private && [[ ${SENTRY_OSV_UNCONFIRMED:-0} != 1 ]] && hold_unconfirmed=true
 sentry_go_private_setup "$H"
-patterns=$SENTRY_GO_PATTERNS
+patterns="$SENTRY_GO_PATTERNS|sumdb=$SENTRY_GO_SUMDB"
 # govulncheck, when installed, tells which Go advisories' code is really in a
 # program. It downloads the public Go vulnerability index and fetches
 # advisories by ID; it does not send module names anywhere.
@@ -89,7 +97,7 @@ if [[ ${SENTRY_GOVULNCHECK:-1} != 0 ]]; then
 fi
 # One fingerprint of the filter, so a changed setting is never served from cache.
 filter=$($skip_private && printf 'skip:%s' "$patterns" || printf 'all')
-filter+="|gvc:${gvc:+1}"
+filter+="|gvc:${gvc:+1}|unconfirmed:$hold_unconfirmed"
 
 if ! $force && ! sentry_needs_refresh "$RESULT" "$TTL" && sentry_safe_regular_file "$RESULT" &&
    "$SENTRY_BIN_JQ" -e --arg f "$filter" '.ok == true and (.failed // 0) == 0 and .filter == $f' "$RESULT" >/dev/null 2>&1; then
@@ -137,18 +145,22 @@ inspect() { # file
       BEGIN { OFS = "\t" }
       !go && match($0, /go1\.[0-9]+(\.[0-9]+)?/) { go = substr($0, RSTART + 2, RLENGTH - 2) }
       ($1 == "dep" || $1 == "mod") && NF >= 3 { n++; name[n] = $2; ver[n] = $3 }
+      $1 == "mod" && $4 ~ /^h1:/ { modsum = 1 }
+      $1 == "build" && $2 ~ /^vcs=/ { vcs = 1 }
       $1 == "=>" && NF >= 3 && n { name[n] = $2; ver[n] = $3 }
       END {
         if (go != "") print "Go", "stdlib", go
         for (i = 1; i <= n; i++) if (ver[i] != "(devel)") print "Go", name[i], ver[i]
         print "#toolchain", "Go " go
+        print "#confirmed", (modsum && !vcs) ? "1" : "0"
       }' | "$SENTRY_BIN_JQ" -Rsc '
         split("\n") | map(select(length > 0) | split("\t")) as $l
         | [$l[] | select(.[0] == "Go")] as $libs
         | {lang: "Go", toolchain: (if ($libs | length) == 0 then "Go (before 1.18)"
-             else ([$l[] | select(.[0] == "#toolchain")][0][1] // "Go") end), libs: $libs}'
+             else ([$l[] | select(.[0] == "#toolchain")][0][1] // "Go") end), libs: $libs,
+           confirmed: ([$l[] | select(.[0] == "#confirmed")][0][1] == "1")}'
   elif [[ $sects == *.gopclntab* || $sects == *.note.go.buildid* ]]; then
-    echo '{"lang":"Go","toolchain":"Go (before 1.13)","libs":[]}'
+    echo '{"lang":"Go","toolchain":"Go (before 1.13)","libs":[],"confirmed":false}'
   elif [[ $sects == *.dep-v0* ]]; then
     { printf '\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03'; section "$f" .dep-v0 | "$BIN_TAIL" -c +3; } |
       "$BIN_GZIP" -dc 2>/dev/null | "$SENTRY_BIN_JQ" -c '
@@ -188,14 +200,17 @@ while IFS= read -r f; do
   info=""
   if [[ -n ${cached[$f]:-} && ${cached[$f]%%$'\t'*} == "$key" ]]; then
     info=${cached[$f]#*$'\t'}
-  else
+  fi
+  # (A Go entry cached before "confirmed" was recorded is read again.)
+  if [[ -z $info || ( $info == '{"lang":"Go",'* && $info != *'"confirmed":'* ) ]]; then
+    info=""
     [[ $("$SENTRY_BIN_HEAD" -c 4 "$f" 2>/dev/null | "$BIN_OD" -An -c | "$SENTRY_BIN_TR" -d ' ') == 177ELF ]] &&
       info=$(inspect "$f")
     [[ -n $info ]] || info='{"lang":"none"}'
   fi
   printf '%s\t%s\t%s\n' "$f" "$key" "$info" >>"$new_cache"
   [[ $info == '{"lang":"none"}' ]] && continue
-  [[ $info == '{"lang":"Go",'*'"libs":[]}' ]] && unchecked+="${f/#$H/\~}"$'\n'
+  [[ $info == '{"lang":"Go",'*'"libs":[]'[,}]* ]] && unchecked+="${f/#$H/\~}"$'\n'
   programs+=$("$SENTRY_BIN_JQ" -c --arg p "$f" '. + {path: $p} | select(.libs | length > 0)' <<<"$info" 2>/dev/null)$'\n'
 done < <(candidates | "$SENTRY_BIN_SORT" -u)
 "$SENTRY_BIN_CHMOD" 0600 "$new_cache" && "$SENTRY_BIN_MV" -f "$new_cache" "$FILE_CACHE"
@@ -206,7 +221,7 @@ nprog=$("$SENTRY_BIN_JQ" 'length' <<<"$programs")
 at=$("$SENTRY_BIN_DATE" -u +%FT%TZ)
 unchecked=$(printf '%s' "$unchecked" | "$SENTRY_BIN_JQ" -Rsc 'split("\n") | map(select(length > 0))')
 if (( nprog == 0 )); then
-  "$SENTRY_BIN_JQ" -cn --arg at "$at" --arg filter "$filter" --argjson unchecked "$unchecked" '{ok:true, source:"binaries", checkedAt:$at, programs:0, libraries:0, skippedPrivate:0, unchecked:$unchecked, filter:$filter, count:0, failed:0, findings:[]}' >"$RESULT.tmp" &&
+  "$SENTRY_BIN_JQ" -cn --arg at "$at" --arg filter "$filter" --argjson unchecked "$unchecked" '{ok:true, source:"binaries", checkedAt:$at, programs:0, libraries:0, skippedPrivate:0, skippedUnconfirmed:0, unchecked:$unchecked, filter:$filter, count:0, failed:0, findings:[]}' >"$RESULT.tmp" &&
     "$SENTRY_BIN_MV" -f "$RESULT.tmp" "$RESULT"
   "$SENTRY_BIN_JQ" -c '. + {stale: false}' "$RESULT"; exit 0
 fi
@@ -222,6 +237,18 @@ else
   libs=$all_libs
 fi
 skipped=$(( $("$SENTRY_BIN_JQ" 'length' <<<"$all_libs") - $("$SENTRY_BIN_JQ" 'length' <<<"$libs") ))
+skipped_unconfirmed=0
+if $hold_unconfirmed; then
+  # A module is sent only if some program installed with `go install
+  # module@version` contains it (the checksum database vouched for it).
+  # The Go version itself ("stdlib") is not a module and is always checked.
+  n_before=$("$SENTRY_BIN_JQ" 'length' <<<"$libs")
+  libs=$("$SENTRY_BIN_JQ" -c --argjson progs "$programs" '
+    ([$progs[] | select(.lang == "Go" and .confirmed == true) | .libs[]] | unique) as $ok
+    | [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (. as $x | any($ok[]; . == $x)))]' <<<"$libs") ||
+    die "could not apply the unconfirmed-origin filter"
+  skipped_unconfirmed=$(( n_before - $("$SENTRY_BIN_JQ" 'length' <<<"$libs") ))
+fi
 nlibs=$("$SENTRY_BIN_JQ" 'length' <<<"$libs")
 hits='{}' failed=0
 for (( start = 0; start < nlibs; start += 1000 )); do
@@ -360,7 +387,7 @@ fi
 # --- 5. Group per program -------------------------------------------------------------------
 "$SENTRY_BIN_JQ" -cn --argjson progs "$programs" --argjson hits "$hits" --argjson det "$details" \
   --argjson nlibs "$nlibs" --argjson failed "$failed" --arg at "$at" --arg home "$H" \
-  --argjson skipped "$skipped" --arg filter "$filter" --argjson unchecked "$unchecked" --argjson reach "$reach" '
+  --argjson skipped "$skipped" --argjson unconf "$skipped_unconfirmed" --arg filter "$filter" --argjson unchecked "$unchecked" --argjson reach "$reach" '
   # Go advisories (and their twins) govulncheck could have found in this
   # program but did not: the vulnerable code is not built in.
   def gone($p; $l; $ids):
@@ -417,7 +444,7 @@ fi
   | map(. as $g | $g[0] + {paths: [$g[].path | sub("^" + $home; "~")], program: ([$g[].path | split("/") | last] | unique | join(", "))} | del(.path, .key))
   | sort_by(-(.severity | rank), -.vulnCount)
   | {ok: true, source: "binaries", checkedAt: $at, programs: ($progs | length), libraries: $nlibs,
-     skippedPrivate: $skipped, unchecked: $unchecked, filter: $filter, count: length,
+     skippedPrivate: $skipped, skippedUnconfirmed: $unconf, unchecked: $unchecked, filter: $filter, count: length,
      checkedBuiltIn: ($reach | length),
      notInProgram: ([$progs[] | . as $p | $p.libs[] | . as $l | ($l | join("\u001f")) as $k
                      | select($hits[$k]) | gone($p; $l; [$hits[$k][]])[]] | length), failed: $failed, findings: .}' >"$RESULT.tmp" 2>/dev/null || { "$SENTRY_BIN_RM" -f "$RESULT.tmp"; die "could not assemble the results"; }

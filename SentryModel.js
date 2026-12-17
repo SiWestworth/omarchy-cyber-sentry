@@ -312,6 +312,10 @@ function programNote(binParsed) {
     + " left out: govulncheck found the vulnerable code isn't built into the program.")
   var skipped = Number(binParsed.skippedPrivate) || 0
   if (skipped > 0) parts.push(skipped + " private Go module" + (skipped === 1 ? " was" : "s were") + " not sent to OSV.dev.")
+  var unconfirmed = Number(binParsed.skippedUnconfirmed) || 0
+  if (unconfirmed > 0) parts.push(unconfirmed + " Go module" + (unconfirmed === 1 ? "" : "s")
+    + " from programs not installed with go install module@version " + (unconfirmed === 1 ? "was" : "were")
+    + " not sent to OSV.dev: where " + (unconfirmed === 1 ? "it" : "they") + " came from can't be confirmed (see the settings).")
   return parts.join(" ")
 }
 

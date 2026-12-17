@@ -1048,7 +1048,10 @@ mkdir -p "$env6/cache/omarchy-cyber-sentry" "$env6/gobin" "$env6/home/.config/go
 cat >"$env6/fake-go" <<'EOF'
 #!/bin/bash
 # fake `go version -m FILE`: the module path and version are the file's text
-read -r mod ver <"$3"; printf '%s: go1.22.0\n\tpath\t%s\n\tmod\t%s\t%s\th1:x\n' "$3" "$mod" "$mod" "$ver"
+# A third word "checkout" makes it a program built from a checkout instead.
+read -r mod ver how <"$3"
+if [[ $how == checkout ]]; then printf '%s: go1.22.0\n\tpath\t%s\n\tmod\t%s\t%s\t\n\tbuild\tvcs=git\n' "$3" "$mod" "$mod" "$ver"
+else printf '%s: go1.22.0\n\tpath\t%s\n\tmod\t%s\t%s\th1:x\n' "$3" "$mod" "$mod" "$ver"; fi
 EOF
 chmod +x "$env6/fake-go"
 i=0
@@ -1069,7 +1072,7 @@ t "osv-fetch: with the option off, no module is held back" \
 # Go's settings file is found the way Go finds it ($GOENV first), with no
 # test seam in the way; rules that exist but can't be read hold everything.
 osv_goenv() {
-  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT \
+  env -u SENTRY_TEST_GO_ENV -u XDG_CONFIG_HOME -u GOPRIVATE -u GONOSUMDB -u GONOPROXY -u GOROOT -u GOSUMDB -u SENTRY_OSV_UNCONFIRMED \
     HOME="$env6/home2" XDG_RUNTIME_DIR="$env6/cache" SENTRY_TEST_GO="$env6/fake-go" SENTRY_TEST_GOBIN_DIR="$env6/gobin" \
     SENTRY_TEST_GOROOT="$env6/noroot" SENTRY_OSV_MAX_PACKAGES=0 "$@" ./osv-fetch --force 2>/dev/null
 }
@@ -1091,6 +1094,37 @@ t "osv-fetch: a relative \$GOENV (depends on Go's working folder) holds every Go
 mkdir -p "$env6/goroot"; echo 'GOPRIVATE=github.com/acme2' >"$env6/goroot/go.env"
 t "osv-fetch: private rules in \$GOROOT/go.env are honoured" \
   jq -e '.skippedPrivate == 2' <<<"$(osv_goenv GOROOT="$env6/goroot")"
+# Without the public checksum database any module could be private: GOSUMDB
+# is resolved as Go resolves it (checked against go env GOSUMDB, Go 1.26).
+t "osv-fetch: GOSUMDB=off holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOSUMDB=off)"
+t "osv-fetch: another checksum database holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOSUMDB=sum.corp.example)"
+t "osv-fetch: sum.golang.org through a mirror URL is still the public database" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV=off GOSUMDB='sum.golang.org https://goproxy.example/sumdb/sum.golang.org')"
+printf 'GOSUMDB=off\n' >"$env6/alt/sumoff.env"
+t "osv-fetch: GOSUMDB=off in the user's Go settings file holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV="$env6/alt/sumoff.env")"
+printf 'GOSUMDB=off\nGOSUMDB=sum.golang.org\n' >"$env6/alt/sumlast.env"
+t "osv-fetch: in a Go settings file the last GOSUMDB wins, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumlast.env")"
+mkdir -p "$env6/rootoff"; echo 'GOSUMDB=off' >"$env6/rootoff/go.env"
+t "osv-fetch: GOSUMDB=off in \$GOROOT/go.env holds every Go module back" \
+  jq -e '.skippedPrivate == 4' <<<"$(osv_goenv GOENV=off GOROOT="$env6/rootoff")"
+printf 'GOSUMDB=sum.golang.org\n' >"$env6/alt/sumpub.env"
+t "osv-fetch: the user's file overrides \$GOROOT/go.env, as in Go" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumpub.env" GOROOT="$env6/rootoff")"
+t "osv-fetch: a set GOSUMDB in the environment overrides the files" \
+  jq -e '.skippedPrivate == 1' <<<"$(osv_goenv GOENV="$env6/alt/sumoff.env" GOSUMDB=sum.golang.org)"
+# Only `go install module@version` (checksum recorded, no VCS details)
+# confirms a Go program is public; one built from a checkout is held back.
+mkdir -p "$env6/gobin2"
+echo "github.com/corp/tool v1.0.0 checkout" >"$env6/gobin2/built"; echo "github.com/public/tool v1.2.3" >"$env6/gobin2/installed"
+chmod +x "$env6/gobin2"/*
+t "osv-fetch: a Go program built from a checkout is held back as unconfirmed" \
+  jq -e '.skippedUnconfirmed == 1 and .skippedPrivate == 0' <<<"$(osv_goenv GOENV=off SENTRY_TEST_GOBIN_DIR="$env6/gobin2" SENTRY_TEST_NPM=/nonexistent)"
+t "osv-fetch: the unconfirmed setting sends a Go program built from a checkout" \
+  jq -e '.skippedUnconfirmed == 0' <<<"$(osv_goenv GOENV=off SENTRY_TEST_GOBIN_DIR="$env6/gobin2" SENTRY_TEST_NPM=/nonexistent SENTRY_OSV_UNCONFIRMED=1)"
 
 # pip, npm and cargo: only packages from the public registries are sent.
 # The fakes print the real formats (cargo 1.100, npm 11, pip 26).
@@ -1509,6 +1543,9 @@ echo '{"id":"RUSTSEC-2020-0071","summary":"time segfault","aliases":["CVE-2020-2
 echo '{"id":"RUSTSEC-2026-0543","summary":"chrono is unmaintained","affected":[{"package":{"ecosystem":"crates.io","name":"chrono"},"database_specific":{"informational":"unmaintained"}}]}' >"$O/RUSTSEC-2026-0543.json"
 echo '{"id":"GHSA-smal-lvec-0001","summary":"smallvec overflow","aliases":["CVE-2021-25900"],"database_specific":{"severity":"HIGH"},"affected":[{"package":{"ecosystem":"crates.io","name":"smallvec"},"ranges":[{"events":[{"introduced":"0"},{"fixed":"1.6.1"}]}]}]}' >"$O/GHSA-smal-lvec-0001.json"
 mkdir -p "$envb/home/.config/go"; echo 'GOPRIVATE=git.corp.example' >"$envb/home/.config/go/env"
+# gotool is built from a checkout, like most programs: these check the lookup
+# itself, so they send modules of unconfirmed origin (tested on their own below).
+export SENTRY_OSV_UNCONFIRMED=1
 run_bin() { SENTRY_TEST_GO_ENV="$envb/home/.config/go/env" SENTRY_PRIVATE_PATTERNS="github.com/acme/*" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch --force 2>/dev/null; }
 bj=$(run_bin)
@@ -1526,6 +1563,12 @@ t "binaudit-fetch: Go programs too old to read are listed, not silently dropped"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
 t "binaudit-fetch: turning the option off sends every module (and the cached result is not reused)" bash -c "grep -q 'git.corp.example' '$envb/body.log'"
+env -u GOSUMDB bash -c "$(declare -f run_bin); run_bin" _ >/dev/null
+: >"$envb/body.log"
+GOSUMDB=off SENTRY_TEST_GO_ENV="$envb/home/.config/go/env" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
+  SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
+t "binaudit-fetch: GOSUMDB=off keeps every Go module back (and the cached result is not reused)" \
+  bash -c "jq -e '([.queries[] | select(.package.ecosystem == \"Go\") | .package.name] | unique == [\"stdlib\"])' '$envb/body.log'"
 # Private patterns are read the way Go reads them (path.Match): classes
 # and a trailing "/" work, and a pattern Go can't read holds every module back.
 bin_pats() { : >"$envb/body.log"; SENTRY_PRIVATE_PATTERNS="$1" XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
@@ -1576,6 +1619,25 @@ t "binaudit-fetch: OSV.dev unreachable with nothing saved is an error" jq -e '.o
 t "binaudit-fetch runs on this machine" bash -c "timeout 300 ./binaudit-fetch | jq -e '.ok == true'"
 
 echo
+# Go modules are sent only when a program installed with `go install
+# module@version` contains them; the rest of a checkout build is held back.
+unset SENTRY_OSV_UNCONFIRMED
+envu=$(new_env); U="$envu/home/.local/bin"; mkdir -p "$U" "$envu/rt" "$envu/st"; chmod 700 "$envu/rt"
+cp "$B/gotool" "$U/gotool"
+{ printf '\xff Go buildinf:\x08\x02'; head -c 16 /dev/zero; printf '\x08go1.22.0\x01'
+  printf 'path\tgolang.org/x/vuln/cmd/govulncheck\nmod\tgolang.org/x/vuln\tv1.1.0\th1:q=\ndep\tgolang.org/x/net\tv0.20.0\th1:x=\n'; } >"$envb/parts/goinst"
+objcopy --add-section .go.buildinfo="$envb/parts/goinst" --add-section .pad="$envb/parts/pad" /usr/bin/true "$U/govulncheck"
+run_binu() { : >"$envb/body.log"; env "$@" SENTRY_TEST_GO_ENV="$envb/home/.config/go/env" XDG_RUNTIME_DIR="$envu/rt" SENTRY_TEST_HOME="$envb/home" \
+  SENTRY_TEST_STATE_DIR="$envu/st" SENTRY_TEST_BIN_DIRS="$U" SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch 2>/dev/null; }
+bju=$(run_binu -u GOSUMDB)
+t "binaudit-fetch: modules only in a program built from a checkout are not sent; ones a go-install program vouches for are" \
+  bash -c "jq -e '[.queries[] | select(.package.ecosystem == \"Go\") | .package.name] | unique == [\"golang.org/x/net\", \"golang.org/x/vuln\", \"stdlib\"]' '$envb/body.log'"
+t "binaudit-fetch: held-back modules of unconfirmed origin are counted" jq -e '.skippedUnconfirmed == 3 and .skippedPrivate == 2' <<<"$bju"
+bju=$(run_binu -u GOSUMDB SENTRY_OSV_UNCONFIRMED=1)
+t "binaudit-fetch: the unconfirmed setting sends them (and the cached result is not reused)" \
+  bash -c "grep -q 'acme2/public' '$envb/body.log'"
+t "binaudit-fetch: with the setting on nothing is held back as unconfirmed" jq -e '.skippedUnconfirmed == 0' <<<"$bju"
+
 echo "== expose-fetch =="
 
 enve=$(new_env); mkdir -p "$enve/bin" "$enve/net/lo" "$enve/net/wlan0" "$enve/net/docker0" "$enve/net/virbr0"

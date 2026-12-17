@@ -1695,6 +1695,7 @@ Panel {
     command: []
     environment: ({ SENTRY_SKIP_PRIVATE: root.binauditSkipPrivate ? "1" : "0",
       SENTRY_GOVULNCHECK: root.binauditGovulncheck ? "1" : "0",
+                    SENTRY_OSV_UNCONFIRMED: root.osvSendUnconfirmed ? "1" : "0",
                     SENTRY_PRIVATE_PATTERNS: root.binauditPrivatePatterns })
     stdout: StdioCollector { id: binStdout; waitForEnd: true }
     onExited: function(exitCode) { root.applyBinaries(exitCode, binStdout.text) }

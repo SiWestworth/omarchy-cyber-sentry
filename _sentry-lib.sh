@@ -245,10 +245,13 @@ sentry_read_conf() {
 # Reads Go settings file $1 the way Go does (cmd/go/internal/cfg): KEY=VALUE
 # lines, a last line without a newline included, symlinks followed. Adds its
 # private patterns to SENTRY_GO_PATTERNS and its GOROOT to SENTRY_GO_FILE_GOROOT.
+# $2 is "user" or "goroot": a GOSUMDB in the user's file goes to
+# SENTRY_GO_USER_SUMDB (the last one wins, as in Go); one in $GOROOT/go.env to
+# SENTRY_GO_ROOT_SUMDB, used only when the user's file has none.
 # Returns 1 when the file exists but can't be read safely (not a regular
 # file, unreadable, or over 1 MiB): the caller then holds every module back.
 sentry_go_read_env_file() {
-  local file=$1 line key val
+  local file=$1 source=${2:-user} line key val
   [[ -e $file || -L $file ]] || return 0           # no file, no rules
   [[ -f $file && -r $file ]] || return 1
   (( $("$SENTRY_BIN_STAT" -L -c %s "$file" 2>/dev/null || echo 2000000) <= 1048576 )) || return 1
@@ -259,6 +262,8 @@ sentry_go_read_env_file() {
     case $key in
       GOPRIVATE|GONOSUMDB|GONOPROXY) SENTRY_GO_PATTERNS+=",${val//\"/}" ;;
       GOROOT) SENTRY_GO_FILE_GOROOT=$val ;;
+      GOSUMDB) if [[ $source == goroot ]]; then SENTRY_GO_ROOT_SUMDB=$val
+               else SENTRY_GO_USER_SUMDB=$val SENTRY_GO_USER_SUMDB_SET=true; fi ;;
     esac
   done <"$file" || return 1
 }
@@ -277,6 +282,15 @@ sentry_go_read_env_file() {
 #     the settings file's GOROOT, or /usr/lib/go)
 # A $GOENV that is a relative path can't be found the way Go would (it
 # depends on Go's working folder), so it also holds everything back.
+#
+# Go checks every module it downloads against the public checksum database
+# (sum.golang.org), which only knows public modules: that is what keeps a
+# private module out unless the rules above name it. With GOSUMDB "off" or
+# another database, any module could be private, so every Go module is held
+# back. GOSUMDB is read as Go reads it (modfetch/sumdb.go): the environment
+# if set, else the user's settings file, else $GOROOT/go.env; its first word
+# must be sum.golang.org (or its key, or the sum.golang.google.cn mirror).
+# It is left in SENTRY_GO_SUMDB for cache fingerprints.
 sentry_go_private_setup() {
   local home=$1 env_file="" goroot g re n
   SENTRY_GO_PATTERNS="${SENTRY_PRIVATE_PATTERNS:-},${GOPRIVATE:-},${GONOSUMDB:-},${GONOPROXY:-}"
@@ -289,10 +303,21 @@ sentry_go_private_setup() {
     [[ $XDG_CONFIG_HOME == /* ]] && env_file=$XDG_CONFIG_HOME/go/env
   elif [[ -n $home ]]; then env_file=$home/.config/go/env
   fi
-  SENTRY_GO_FILE_GOROOT=""
-  if [[ -n $env_file ]]; then sentry_go_read_env_file "$env_file" || SENTRY_GO_BAD_GLOB=true; fi
+  SENTRY_GO_FILE_GOROOT="" SENTRY_GO_USER_SUMDB="" SENTRY_GO_USER_SUMDB_SET=false SENTRY_GO_ROOT_SUMDB=""
+  if [[ -n $env_file ]]; then sentry_go_read_env_file "$env_file" user || SENTRY_GO_BAD_GLOB=true; fi
   goroot=${GOROOT:-${SENTRY_GO_FILE_GOROOT:-${SENTRY_TEST_GOROOT:-/usr/lib/go}}}
-  if [[ $goroot == /* ]]; then sentry_go_read_env_file "$goroot/go.env" || SENTRY_GO_BAD_GLOB=true; fi
+  if [[ $goroot == /* ]]; then sentry_go_read_env_file "$goroot/go.env" goroot || SENTRY_GO_BAD_GLOB=true; fi
+  if [[ -n ${GOSUMDB:-} ]]; then SENTRY_GO_SUMDB=$GOSUMDB
+  elif $SENTRY_GO_USER_SUMDB_SET; then SENTRY_GO_SUMDB=$SENTRY_GO_USER_SUMDB
+  else SENTRY_GO_SUMDB=$SENTRY_GO_ROOT_SUMDB
+  fi
+  local -a sumdb; read -ra sumdb <<<"$SENTRY_GO_SUMDB"
+  # Empty: Go refuses to download anything ("missing GOSUMDB"), and older Go
+  # used sum.golang.org, so nothing private can have come in that way.
+  case ${sumdb[0]:-} in
+    ""|sum.golang.org|sum.golang.google.cn|"sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8") ;;
+    *) SENTRY_GO_BAD_GLOB=true ;;
+  esac
   local -a list; IFS=',' read -ra list <<<"$SENTRY_GO_PATTERNS"
   for g in "${list[@]}"; do
     g=${g#"${g%%[![:space:]]*}"}; g=${g%"${g##*[![:space:]]}"}; g=${g%/}
