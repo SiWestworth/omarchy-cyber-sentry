@@ -71,8 +71,17 @@ you don't have all four — and queries [OSV.dev](https://osv.dev) for each
 globally-installed package (`pip inspect`, `npm ls -g`, `cargo install --list`,
 and the module info embedded in binaries under `~/go/bin`). Node and Python installed through mise are scanned too.
 
-Only packages that come from the public registries are sent (setting on by
-default). These stay on your machine:
+Only packages known to come from the public registries are sent (setting on
+by default). These stay on your machine:
+
+- npm and pip packages whose registry can't be confirmed. npm (7 and later)
+  and pip don't record which registry a global package was downloaded from,
+  so a package without npm's public-registry record, and every pip package
+  without a `direct_url`, could have come from a private registry. In
+  practice this means most npm and pip global packages are not checked. To
+  check them anyway, turn on "Also send npm and pip packages whose registry
+  can't be confirmed"; the rules below still apply then. cargo records the
+  registry of each crate, and crates.io crates are sent.
 
 - packages installed from a folder, a git repository or a URL: `cargo
   install --path` or `--git`, `npm i -g ./dir` or `npm link`, and pip
@@ -86,11 +95,6 @@ default). These stay on your machine:
 - every package of an ecosystem whose settings file (`.npmrc`, `pip.conf`)
   exists but can't be read
 - private Go modules in `~/go/bin`, by the same rule as below
-
-One case can't be told apart: npm records nothing about where a global
-package came from when it was installed from a registry or a `.tgz` file,
-so a package installed from a private tarball without a scope looks public.
-Give such packages a scope mapped in `.npmrc`, or turn off the OSV.dev check.
 
 This is
 deliberately scoped to *global* installs only, not arbitrary project
@@ -582,6 +586,7 @@ Open the Omarchy settings UI and configure these under the **Cyber Sentry** sect
 | Check AUR build scripts | on | Toggle the AUR build/install script check |
 | Check Go and Rust programs | on | Toggle the built-in library check for Go/Rust programs |
 | Never send private package names | on | Leave private Go modules and non-public pip/npm/cargo packages out of the OSV.dev checks (see above) |
+| Also send npm and pip packages whose registry can't be confirmed | off | Check npm and pip global packages on OSV.dev even though npm and pip don't record where they came from (see above) |
 | Extra private Go modules | (empty) | GOPRIVATE-style globs for modules to keep private |
 | Use govulncheck | on | When govulncheck is installed, leave out Go advisories whose code isn't built into the program |
 | List reachable services | on | Toggle the reachable-services list with sandbox scores |

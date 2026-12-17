@@ -988,6 +988,8 @@ export SENTRY_TEST_PIP=/nonexistent
 export SENTRY_TEST_CARGO=/nonexistent
 export SENTRY_TEST_GO=/nonexistent
 export SENTRY_TEST_MISE_DIR=/nonexistent
+# These check the lookup itself; the fakes record no registry, so send them.
+export SENTRY_OSV_UNCONFIRMED=1
 
 osv_out=$(./osv-fetch --force 2>&1)
 osv_json=$(jq -c . <<<"$osv_out" 2>/dev/null || echo "{}")
@@ -1101,7 +1103,7 @@ printf '%s\n' 'ripgrep v14.1.1:' '    rg' 'mytool v0.1.0 (/home/me/src/mytool):'
 EOF
 cat >"$env7/bin/npm" <<'EOF'
 #!/bin/bash
-echo '{"dependencies":{"is-number":{"version":"7.0.0"},"@corp/tool":{"version":"1.0.0","resolved":"file:../../src/tool"},
+echo '{"dependencies":{"is-number":{"version":"7.0.0"},"pubtool":{"version":"1.0.0","resolved":"https://registry.npmjs.org/pubtool/-/pubtool-1.0.0.tgz"},"@corp/tool":{"version":"1.0.0","resolved":"file:../../src/tool"},
   "@acme/lib":{"version":"3.0.0"},"leftpad":{"version":"1.3.0","resolved":"https://npm.corp.example/leftpad/-/leftpad-1.3.0.tgz"}}}'
 EOF
 cat >"$env7/bin/pip" <<'EOF'
@@ -1113,7 +1115,7 @@ chmod +x "$env7/bin"/*
 printf '@acme:registry=https://npm.acme.example/\n' >"$env7/home/.npmrc"
 osv_pkgs() {
   env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS -u PIP_CONFIG_FILE -u npm_config_registry -u NPM_CONFIG_REGISTRY \
-    -u NPM_CONFIG_USERCONFIG -u npm_config_userconfig -u XDG_CONFIG_HOME \
+    -u NPM_CONFIG_USERCONFIG -u npm_config_userconfig -u XDG_CONFIG_HOME -u SENTRY_OSV_UNCONFIRMED \
     HOME="$env7/home" XDG_RUNTIME_DIR="$env7/cache" SENTRY_TEST_CARGO="$env7/bin/cargo" SENTRY_TEST_NPM="$env7/bin/npm" \
     SENTRY_TEST_PIP="$env7/bin/pip" SENTRY_TEST_GO=/nonexistent SENTRY_TEST_MISE_DIR=/nonexistent SENTRY_OSV_MAX_PACKAGES=0 \
     "$@" ./osv-fetch --force 2>/dev/null
@@ -1128,10 +1130,10 @@ printf '[global]\nextra-index-url = https://pypi.corp.example/simple\n' >"$env7/
 t "osv-fetch: a pip.conf extra index holds back every pip package" \
   jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs PIP_CONFIG_FILE="$env7/home/pip.conf")"
 t "osv-fetch: npm set to another default registry holds back every npm package" \
-  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs npm_config_registry=https://npm.corp.example/)"
+  jq -e '.skippedPrivate == 8' <<<"$(osv_pkgs npm_config_registry=https://npm.corp.example/)"
 chmod 000 "$env7/home/.npmrc"
 t "osv-fetch: an npm settings file that can't be read holds back every npm package" \
-  jq -e '.skippedPrivate == 7' <<<"$(osv_pkgs)"
+  jq -e '.skippedPrivate == 8' <<<"$(osv_pkgs)"
 chmod 600 "$env7/home/.npmrc"
 # A local path in a cargo source is never part of what is sent, even with
 # the option off: check what the request would carry.
@@ -1144,6 +1146,23 @@ cp osv-fetch "$env7/net/osv-fetch"
   SENTRY_TEST_PIP=/nonexistent SENTRY_TEST_GO=/nonexistent SENTRY_TEST_MISE_DIR=/nonexistent SENTRY_SKIP_PRIVATE=0 ./osv-fetch --force >/dev/null 2>&1)
 t "osv-fetch: a cargo install's local path is never sent, even with the option off" \
   bash -c "grep -q '\"mytool\"' '$env7/net/sent.log' && ! grep -q '/home/me' '$env7/net/sent.log' && grep -q '\"version\":\"0.1.0\"' '$env7/net/sent.log'"
+# npm and pip don't record where a global package came from: without npm's
+# public-registry record, or for any pip package, the origin is unconfirmed.
+t "osv-fetch: npm and pip packages of unconfirmed origin are held back by default" \
+  jq -e '.skippedUnconfirmed == 2 and .skippedPrivate == 6' <<<"$(osv_pkgs)"
+t "osv-fetch: the unconfirmed setting sends them, and still holds the private ones" \
+  jq -e '.skippedUnconfirmed == 0 and .skippedPrivate == 6' <<<"$(osv_pkgs SENTRY_OSV_UNCONFIRMED=1)"
+mkdir -p "$env7/mise/node/1.0.0/lib/node_modules/"{bare,pub} "$env7/mise/python/3.0.0/lib/python3.0/site-packages/bare-1.0.dist-info"
+echo '{"name":"bare","version":"1.0.0"}' >"$env7/mise/node/1.0.0/lib/node_modules/bare/package.json"
+echo '{"name":"pub","version":"1.0.0","_resolved":"https://registry.npmjs.org/pub/-/pub-1.0.0.tgz"}' >"$env7/mise/node/1.0.0/lib/node_modules/pub/package.json"
+printf 'Name: barepy\nVersion: 1.0\n' >"$env7/mise/python/3.0.0/lib/python3.0/site-packages/bare-1.0.dist-info/METADATA"
+: >"$env7/net/sent.log"; cp osv-fetch "$env7/net/osv-fetch"
+(cd "$env7/net" && env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS -u PIP_CONFIG_FILE -u npm_config_registry -u NPM_CONFIG_REGISTRY \
+  -u NPM_CONFIG_USERCONFIG -u npm_config_userconfig -u XDG_CONFIG_HOME -u SENTRY_SKIP_PRIVATE -u SENTRY_OSV_UNCONFIRMED \
+  HOME="$env7/home" XDG_RUNTIME_DIR="$env7/cache" SENTRY_TEST_CARGO="$env7/bin/cargo" SENTRY_TEST_NPM="$env7/bin/npm" \
+  SENTRY_TEST_PIP="$env7/bin/pip" SENTRY_TEST_GO=/nonexistent SENTRY_TEST_MISE_DIR="$env7/mise" ./osv-fetch --force >/dev/null 2>&1)
+t "osv-fetch: by default only confirmed public packages are sent (cargo crates.io, npm with a public-registry record, mise included)" \
+  bash -c "[[ \$(jq -r '.package.name' '$env7/net/sent.log' | sort | tr '\n' ' ') == 'pub pubtool ripgrep ' ]]"
 
 # mise-managed installs are read from disk; alias symlinks are not re-read.
 env5b=$(new_env)
@@ -1166,7 +1185,7 @@ for src in osv ghsa nvd arch kev alerts; do
   off=$(./$src-fetch 2>/dev/null)
   t "$src-fetch offline with nothing saved is an error" jq -e '.ok == false' <<<"$off"
 done
-unset https_proxy
+unset https_proxy SENTRY_OSV_UNCONFIRMED
 
 unset SENTRY_TEST_NPM SENTRY_TEST_PIP SENTRY_TEST_CARGO SENTRY_TEST_GO SENTRY_TEST_MISE_DIR
 export XDG_RUNTIME_DIR="$old_runtime"

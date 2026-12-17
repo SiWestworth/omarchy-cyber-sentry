@@ -116,6 +116,7 @@ Panel {
   readonly property bool binauditEnabled: setting("binauditEnabled", true)
   readonly property bool binauditSkipPrivate: setting("binauditSkipPrivate", true)
   readonly property bool binauditGovulncheck: setting("binauditGovulncheck", true)
+  readonly property bool osvSendUnconfirmed: setting("osvSendUnconfirmed", false)
   readonly property string binauditPrivatePatterns: String(setting("binauditPrivatePatterns", "") || "").trim()
   readonly property bool exposeCheckEnabled: setting("exposeCheckEnabled", true)
   readonly property bool euvdEnabled: setting("euvdEnabled", true)
@@ -1551,6 +1552,7 @@ Panel {
     command: []
     // Same private-module rule as the program check: never send them.
     environment: ({ SENTRY_SKIP_PRIVATE: root.binauditSkipPrivate ? "1" : "0",
+                    SENTRY_OSV_UNCONFIRMED: root.osvSendUnconfirmed ? "1" : "0",
                     SENTRY_PRIVATE_PATTERNS: root.binauditPrivatePatterns })
     stdout: StdioCollector { id: osvStdout; waitForEnd: true }
     stderr: StdioCollector { id: osvStderr; waitForEnd: true }
