@@ -29,7 +29,9 @@ export PATH=/usr/bin LC_ALL=C
 
 out=/var/lib/cyber-sentry/integrity.json
 [[ ${1:-} == --out && -n ${2:-} ]] && out=$2
-pacman_bin="${SENTRY_TEST_PACMAN:-/usr/bin/pacman}"
+pacman_bin=/usr/bin/pacman
+# Test seam; never honoured as root, where it would name a program to run.
+[[ $EUID != 0 && -n ${SENTRY_TEST_PACMAN:-} ]] && pacman_bin=$SENTRY_TEST_PACMAN
 started=$(/usr/bin/date -u +%FT%TZ)
 
 dir=${out%/*}

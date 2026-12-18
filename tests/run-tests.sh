@@ -959,6 +959,14 @@ t "epss-fetch returns error for bad CVE format" \
   bash -c 'out=$(./epss-fetch "NOT-A-CVE"); echo "$out" | jq -e ".ok == false"'
 
 echo
+echo "== exploitdb-fetch =="
+
+envx=$(new_env); mkdir -p "$envx/omarchy-cyber-sentry"; chmod 700 "$envx"
+printf 'id,file,description\n1,a,"Longer number",CVE-2021-31566\n2,b,"Exact",CVE-2022-0847;OSVDB-1\n3,c,"Other",\n' >"$envx/omarchy-cyber-sentry/exploitdb.csv"
+t "exploitdb-fetch: a CVE matches only its whole number" \
+  jq -e '.matches == {"CVE-2022-0847": ["Exact"]}' <<<"$(XDG_RUNTIME_DIR="$envx" ./exploitdb-fetch CVE-2021-3156 CVE-2022-0847)"
+
+echo
 echo "== exploitdb-fetch live =="
 
 if curl -fsS --max-time 12 -o /dev/null "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv" 2>/dev/null; then
@@ -1303,9 +1311,11 @@ t "eol-fetch offline with saved data is marked stale" jq -e '.ok == true and .st
 enve2=$(new_env); chmod 700 "$enve2"
 ej3=$(XDG_RUNTIME_DIR="$enve2" SENTRY_TEST_EOL_URL="https://127.0.0.1:9/x" ./eol-fetch 2>/dev/null)
 t "eol-fetch offline with nothing saved is an error" jq -e '.ok == false' <<<"$ej3"
-if curl -fsS --max-time 8 -o /dev/null "https://endoflife.date/api/v1/products/python/" 2>/dev/null; then
-  enve3=$(new_env); chmod 700 "$enve3"
-  ej4=$(XDG_RUNTIME_DIR="$enve3" ./eol-fetch 2>/dev/null)
+# The feed is downloaded once, here: a slow or dropped connection is a SKIP,
+# while a feed the script can't read any more is still a FAIL.
+enve3=$(new_env); chmod 700 "$enve3"
+if curl -fsSL --retry 2 --max-time 60 -o "$enve3/full.json" "https://endoflife.date/api/v1/products/full" 2>/dev/null; then
+  ej4=$(XDG_RUNTIME_DIR="$enve3" SENTRY_TEST_EOL_FILE="$enve3/full.json" ./eol-fetch 2>/dev/null)
   t "eol-fetch live: runs on this machine and matches installed software" jq -e '.ok == true and .matched > 0' <<<"$ej4"
 else
   echo "  SKIP  eol-fetch live (endoflife.date unreachable)"
@@ -1346,6 +1356,10 @@ xk() { jq -c --arg k "$1" '[.findings[] | select(.kind == $k)]' <<<"$xj"; }
 t "ext-fetch: an id on the malicious list is found (case-insensitive)" jq -e 'length == 1 and .[0].id == "evil.pub"' <<<"$(xk malicious)"
 t "ext-fetch: a long run of invisible characters is hidden code" jq -e 'length == 1 and .[0].id == "hide.pub" and (.[0].detail | test("main.js"))' <<<"$(xk hidden-code)"
 t "ext-fetch: an unpacked Chromium extension outside system folders is flagged" jq -e 'length == 1 and .[0].id == "devext" and (.[0].detail | test("Sketchy"))' <<<"$(xk sideloaded)"
+mkdir -p "$envx/dots/.config/chromium/Default" "$envx/dots-rt"; chmod 700 "$envx/dots-rt"
+echo '{"extensions":{"settings":{"dots":{"location":4,"path":"/usr/../home/me/evil","manifest":{"name":"Dots"}}}}}' >"$envx/dots/.config/chromium/Default/Preferences"
+t "ext-fetch: a path that climbs out of a system folder with .. is still flagged" jq -e '[.findings[].id] == ["dots"]' \
+  <<<"$(XDG_RUNTIME_DIR="$envx/dots-rt" SENTRY_TEST_HOME="$envx/dots" SENTRY_TEST_EXT_FILE="$envx/list.json" ./ext-fetch --force 2>/dev/null)"
 t "ext-fetch: store, built-in and Omarchy-loaded Chromium extensions are not flagged" jq -e '[.[].id] == ["devext"]' <<<"$(xk sideloaded)"
 t "ext-fetch: an unsigned Firefox add-on in the profile is flagged, system ones are not" jq -e 'length == 1 and .[0].id == "unsigned@x"' <<<"$(xk unsigned)"
 t "ext-fetch: counts and what was checked" jq -e '.ok == true and .count == 4 and .bad == 2 and .listSize == 2 and .editors == [{"editor":"VS Code","count":3}]' <<<"$xj"
@@ -1521,6 +1535,9 @@ printf '%s' '{"ok":true,"advisories":[{"name":"AVG-1","packages":"foo=1.0-1","se
 XDG_RUNTIME_DIR="$envs/rt" SENTRY_TEST_PACMAN_DB="$envs/db" SENTRY_TEST_PACMAN="$envs/bin/pacman" SENTRY_TEST_ARCH_JSON="$envs/arch.json" ./sbom-export --out "$envs/v.cdx.json" >/dev/null 2>&1
 t "sbom-export: confirmed advisories are listed against their package" jq -e '[.vulnerabilities[] | select(.id == "AVG-1")][0] | (.affects[0].ref | startswith("pkg:alpm/arch/foo@")) and .analysis == null' "$envs/v.cdx.json"
 t "sbom-export: unconfirmed advisories are listed as in triage" jq -e '[.vulnerabilities[] | select(.id == "AVG-2")][0].analysis.state == "in_triage"' "$envs/v.cdx.json"
+jq -cn '{ok: true, advisories: [range(0; 2000) | {name: "AVG-\(.)", packages: "foo=1.0-1", severity: "High", type: ("x" * 60), fixed: "1.1-1", cves: ["CVE-2026-1"]}]}' >"$envs/many.json"
+XDG_RUNTIME_DIR="$envs/rt" SENTRY_TEST_PACMAN_DB="$envs/db" SENTRY_TEST_PACMAN="$envs/bin/pacman" SENTRY_TEST_ARCH_JSON="$envs/many.json" ./sbom-export --out "$envs/many.cdx.json" >/dev/null 2>&1
+t "sbom-export: more advisories than fit in one argument (128 KB) still export" jq -e '.vulnerabilities | length == 2000' "$envs/many.cdx.json"
 t "sbom-export: the file is private to you" bash -c "[[ \$(stat -c %a '$envs/out.cdx.json') == 600 ]]"
 t "sbom-export runs on this machine" bash -c "./sbom-export --out '$envs/real.cdx.json' | jq -e '.ok == true and .components > 0'"
 
@@ -1592,6 +1609,19 @@ ej=$(XDG_RUNTIME_DIR="$envb/evil-rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_S
 t "binaudit-fetch: a command hidden in a section's offset is never run" test ! -e "$envb/ran-offset"
 t "binaudit-fetch: a command hidden in a section's size is never run" test ! -e "$envb/ran-size"
 t "binaudit-fetch: files with forged section names don't break the check" jq -e '.ok == true' <<<"$ej"
+# A 200 KB library list that unpacks to 200 MB is cut off, not loaded whole, and
+# more libraries than fit in one 128 KB argument are still checked.
+mkdir -p "$envb/big"
+{ printf '\x78\x9c'; head -c 200000000 /dev/zero | tr '\0' ' ' | gzip -9c | tail -c +11; } >"$envb/parts/bomb"
+objcopy --add-section .dep-v0="$envb/parts/bomb" --add-section .pad="$envb/parts/pad" /usr/bin/true "$envb/big/bomb"
+jq -cn '{packages: [range(0; 6000) | {name: "crate-number-\(.)", version: "1.0.0", source: "crates.io"}] + [{name: "time", version: "0.1.40", source: "crates.io"}]}' >"$envb/parts/many.json"
+{ printf '\x78\x9c'; gzip -nc "$envb/parts/many.json" | tail -c +11; } >"$envb/parts/many"
+objcopy --add-section .dep-v0="$envb/parts/many" --add-section .pad="$envb/parts/pad" /usr/bin/true "$envb/big/many"
+chmod +x "$envb/big"/*; mkdir -p "$envb/big-rt"; chmod 700 "$envb/big-rt"
+gj=$(ulimit -v 1500000; XDG_RUNTIME_DIR="$envb/big-rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/big-st" SENTRY_TEST_BIN_DIRS="$envb/big" \
+  SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch --force 2>/dev/null)
+t "binaudit-fetch: 6001 libraries are checked, and a packed bomb is dropped" jq -e '.ok == true and .programs == 1 and .libraries == 6001 and .findings[0].program == "many"' <<<"$gj"
+t "binaudit-fetch: an unpacked library list is capped" bash -c "grep -qF 'SENTRY_BIN_HEAD\" -c \"\$MAX_SECTION\" | \"\$SENTRY_BIN_JQ' binaudit-fetch"
 : >"$envb/body.log"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1
@@ -1969,6 +1999,20 @@ t "trivy-fetch: finding carries id, image, package, versions, severity" \
 t "trivy-fetch: an image with no vulnerabilities contributes nothing" \
   jq -e '[.findings[] | select(.image == "postgres:16")] | length == 0' <<<"$trivy_scan_json"
 
+# Left alone, Trivy asks a registry about an image it can't open locally, which
+# names a private image to Docker Hub.
+cat >"$env8/bin/spy-trivy" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" "telemetry=\${TRIVY_DISABLE_TELEMETRY:-}" "version=\${TRIVY_SKIP_VERSION_CHECK:-}" >>"$env8/trivy.args"
+echo '{"Results":[]}'
+EOF
+chmod +x "$env8/bin/spy-trivy"
+SENTRY_TEST_TRIVY="$env8/bin/spy-trivy" SENTRY_TEST_DOCKER="$env8/bin/fake-docker" ./trivy-fetch --force >/dev/null 2>&1
+t "trivy-fetch: images are only read from local stores, never looked up in a registry" \
+  bash -c "grep -q -- '--image-src docker,podman,containerd ' '$env8/trivy.args' && ! grep -q remote '$env8/trivy.args'"
+t "trivy-fetch: Trivy's usage data and version check are off" \
+  bash -c "grep -qx 'telemetry=true' '$env8/trivy.args' && grep -qx 'version=true' '$env8/trivy.args'"
+
 export XDG_RUNTIME_DIR="$old_runtime"
 
 echo
@@ -2024,6 +2068,16 @@ t "notifications are cleaned" grep -q 'SentryModel.notifyText(headline, 200), Se
 
 echo
 echo "== attacks (fake feeds, no network) =="
+# Limits read from the environment end up in bash arithmetic, which runs a
+# command hidden in a value: every script must refuse one that isn't a number.
+envl=$(new_env); chmod 700 "$envl"
+mkdir -p "$envl/omarchy-cyber-sentry"; echo '[]' >"$envl/omarchy-cyber-sentry/arch-advisories.json"   # (its age is compared with the limit)
+for pair in arch-fetch:SENTRY_ARCH_TTL kev-fetch:SENTRY_KEV_TTL osv-fetch:SENTRY_OSV_MAX_PACKAGES trivy-fetch:SENTRY_TRIVY_MAX_IMAGES eol-fetch:SENTRY_MAX_STALE; do
+  lj=$(env XDG_RUNTIME_DIR="$envl" "${pair#*:}=PATH[\$(touch $envl/ran)]" timeout 20 "./${pair%%:*}" 2>/dev/null)
+  t "${pair%%:*}: a ${pair#*:} that isn't a number is refused" jq -e '.ok == false and (.error | endswith("must be a whole number"))' <<<"$lj"
+done
+t "a command hidden in a limit setting is never run" test ! -e "$envl/ran"
+t "integrity-check: the test override is ignored as root" grep -qF '[[ $EUID != 0 && -n ${SENTRY_TEST_PACMAN:-} ]] && pacman_bin=' integrity-check
 at=$(new_env); cp -a "$ROOT/." "$at/plugin"; AX="$at/x"; mkdir -p "$AX"
 cat >"$at/curl" <<'EOF'
 #!/bin/bash

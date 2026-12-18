@@ -59,6 +59,7 @@ readonly RESULT="$CACHE_DIR/binaudit.json"
 readonly DETAILS="$CACHE_DIR/osv-vulns"
 readonly TTL="${SENTRY_BINAUDIT_TTL:-21600}"     # 6 hours
 readonly DETAIL_TTL=604800                       # vulnerability records: a week
+readonly MAX_SECTION=$((16 * 1024 * 1024))   # a library list, packed or unpacked; real ones are under 1 MB
 readonly MAX_FILE=$((400 * 1024 * 1024))
 readonly MAX_DETAILS=400
 readonly H="${SENTRY_TEST_HOME:-$HOME}"
@@ -136,7 +137,8 @@ section() { # file name
   # pose as these columns. Bash arithmetic runs commands hidden in a value, so
   # only plain hex numbers go further.
   [[ $off =~ ^[0-9a-f]{1,15}$ && $size =~ ^[0-9a-f]{1,15}$ ]] || return 1
-  "$BIN_TAIL" -c +$((16#$off + 1)) "$1" 2>/dev/null | "$SENTRY_BIN_HEAD" -c $((16#$size))
+  size=$((16#$size)); (( size <= MAX_SECTION )) || size=$MAX_SECTION
+  "$BIN_TAIL" -c +$((16#$off + 1)) "$1" 2>/dev/null | "$SENTRY_BIN_HEAD" -c "$size"
 }
 
 # One JSON line: {lang, toolchain, libs:[[ecosystem,name,version]…]} or {lang:"none"}.
@@ -166,7 +168,7 @@ inspect() { # file
     echo '{"lang":"Go","toolchain":"Go (before 1.13)","libs":[],"confirmed":false}'
   elif [[ $sects == *.dep-v0* ]]; then
     { printf '\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03'; section "$f" .dep-v0 | "$BIN_TAIL" -c +3; } |
-      "$BIN_GZIP" -dc 2>/dev/null | "$SENTRY_BIN_JQ" -c '
+      "$BIN_GZIP" -dc 2>/dev/null | "$SENTRY_BIN_HEAD" -c "$MAX_SECTION" | "$SENTRY_BIN_JQ" -c '
         {lang: "Rust", toolchain: "Rust (full dependency list)",
          libs: [.packages[]? | select(.source == "crates.io") | ["crates.io", .name, .version]]}' 2>/dev/null ||
       echo '{"lang":"none"}'
@@ -246,8 +248,8 @@ if $hold_unconfirmed; then
   # module@version` contains it (the checksum database vouched for it).
   # The Go version itself ("stdlib") is not a module and is always checked.
   n_before=$("$SENTRY_BIN_JQ" 'length' <<<"$libs")
-  libs=$("$SENTRY_BIN_JQ" -c --argjson progs "$programs" '
-    ([$progs[] | select(.lang == "Go" and .confirmed == true) | .libs[]] | unique) as $ok
+  libs=$("$SENTRY_BIN_JQ" -c --slurpfile progs <(printf '%s' "$programs") '
+    ([$progs[0][] | select(.lang == "Go" and .confirmed == true) | .libs[]] | unique) as $ok
     | [.[] | select(.[0] != "Go" or .[1] == "stdlib" or (. as $x | any($ok[]; . == $x)))]' <<<"$libs") ||
     die "could not apply the unconfirmed-origin filter"
   skipped_unconfirmed=$(( n_before - $("$SENTRY_BIN_JQ" 'length' <<<"$libs") ))
@@ -267,9 +269,10 @@ for (( start = 0; start < nlibs; start += 1000 )); do
   if ! "$SENTRY_BIN_JQ" -e '.results | type == "array"' >/dev/null 2>&1 <<<"$resp"; then
     failed=$((failed + 1)); continue
   fi
-  hits=$("$SENTRY_BIN_JQ" -c --argjson s "$start" --argjson libs "$libs" --argjson h "$hits" '
-    reduce (.results | to_entries[]) as $r ($h;
-      ([$r.value.vulns[]?.id | strings]) as $ids
+  hits=$("$SENTRY_BIN_JQ" -c --argjson s "$start" --slurpfile libs <(printf '%s' "$libs") --slurpfile h <(printf '%s' "$hits") '
+    ($libs[0]) as $libs | reduce (.results | to_entries[]) as $r ($h[0];
+      # (IDs become file names below.)
+      ([$r.value.vulns[]?.id | strings | select(test("\\A[A-Za-z0-9._:-]{1,100}\\z"))]) as $ids
       | if ($ids | length) > 0 then .[$libs[$s + $r.key] | join("\u001f")] = $ids else . end)' <<<"$resp")
 done
 if (( failed > 0 )) && [[ $hits == '{}' ]]; then
@@ -379,18 +382,20 @@ if [[ -n $gvc ]]; then
            found: ([.[].finding? | select(. != null and .trace[0].function != null) | .osv] | unique)}' 2>/dev/null)
     fi
     [[ -n $r ]] || continue
-    reach=$("$SENTRY_BIN_JQ" -c --arg p "$p" --argjson r "$r" '.[$p] = $r' <<<"$reach")
-    old_reach=$("$SENTRY_BIN_JQ" -c --arg p "$p" --arg k "$key" --argjson now "$now" --argjson r "$r" \
-      '.[$p] = {key: $k, at: $now, r: $r}' <<<"$old_reach")
-  done < <("$SENTRY_BIN_JQ" -r --argjson hits "$hits" '.[] | select(.lang == "Go")
+    reach=$("$SENTRY_BIN_JQ" -c --arg p "$p" --slurpfile r <(printf '%s' "$r") '.[$p] = $r[0]' <<<"$reach")
+    old_reach=$("$SENTRY_BIN_JQ" -c --arg p "$p" --arg k "$key" --argjson now "$now" --slurpfile r <(printf '%s' "$r") \
+      '.[$p] = {key: $k, at: $now, r: $r[0]}' <<<"$old_reach")
+  done < <("$SENTRY_BIN_JQ" -r --slurpfile hits <(printf '%s' "$hits") '($hits[0]) as $hits | .[] | select(.lang == "Go")
              | select(any(.libs[]; $hits[join("\u001f")] != null)) | .path' <<<"$programs")
   t=$(sentry_mktemp "$CACHE_DIR") && printf '%s' "$old_reach" >"$t" && "$SENTRY_BIN_MV" -f "$t" "$REACH_FILE"
 fi
 
 # --- 5. Group per program -------------------------------------------------------------------
-"$SENTRY_BIN_JQ" -cn --argjson progs "$programs" --argjson hits "$hits" --argjson det "$details" \
+# The lists go in as files: one command-line argument may not be over 128 KB.
+"$SENTRY_BIN_JQ" -cn --slurpfile progs <(printf '%s' "$programs") --slurpfile hits <(printf '%s' "$hits") --slurpfile det <(printf '%s' "$details") \
   --argjson nlibs "$nlibs" --argjson failed "$failed" --arg at "$at" --arg home "$H" \
-  --argjson skipped "$skipped" --argjson unconf "$skipped_unconfirmed" --arg filter "$filter" --argjson unchecked "$unchecked" --argjson reach "$reach" '
+  --argjson skipped "$skipped" --argjson unconf "$skipped_unconfirmed" --arg filter "$filter" --argjson unchecked "$unchecked" --slurpfile reach <(printf '%s' "$reach") '
+  ($progs[0]) as $progs | ($hits[0]) as $hits | ($det[0]) as $det | ($reach[0]) as $reach |
   # Go advisories (and their twins) govulncheck could have found in this
   # program but did not: the vulnerable code is not built in.
   def gone($p; $l; $ids):

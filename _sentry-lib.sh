@@ -145,6 +145,16 @@ sentry_is_count() {
   [[ $1 =~ ^(0|[1-9][0-9]{0,8})$ ]]
 }
 
+# Optional limits from the environment (SENTRY_ARCH_TTL, SENTRY_OSV_MAX_PACKAGES
+# and the like) end up in arithmetic too, so a bad one stops the script here.
+for sentry_v in "${!SENTRY_@}"; do
+  case $sentry_v in *_TTL|*_MAX_*) ;; *) continue ;; esac
+  sentry_is_count "${!sentry_v}" && continue
+  "$SENTRY_BIN_JQ" -cn --arg v "$sentry_v" '{ok:false, error:($v + " must be a whole number")}'
+  exit 0
+done
+unset sentry_v
+
 # True if $1 (a cache file) is missing/empty or older than $2 seconds — i.e.
 # the caller should refetch rather than serve the cache as-is.
 sentry_needs_refresh() {

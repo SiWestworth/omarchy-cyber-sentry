@@ -60,8 +60,13 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL"; then
 
     findings_ndjson=""
     for img in "${images[@]}"; do
-      raw=$("$SENTRY_BIN_TIMEOUT" "$SCAN_TIMEOUT" "$trivy_bin" image --format json --severity HIGH,CRITICAL \
-        --scanners vuln -q "$img" 2>/dev/null)
+      # Local image stores only: by default Trivy goes on to look an image it
+      # can't open up in its registry (Docker Hub when none is named), which
+      # would send the name of a private image. Its usage data and version
+      # check are off too; only its vulnerability database is downloaded.
+      raw=$(TRIVY_DISABLE_TELEMETRY=true TRIVY_SKIP_VERSION_CHECK=true \
+        "$SENTRY_BIN_TIMEOUT" "$SCAN_TIMEOUT" "$trivy_bin" image --image-src docker,podman,containerd --offline-scan \
+        --format json --severity HIGH,CRITICAL --scanners vuln -q -- "$img" 2>/dev/null)
       # Timed out or broke: not checked, which is not the same as clean.
       [[ -n $raw ]] || { failed=$((failed + 1)); continue; }
 

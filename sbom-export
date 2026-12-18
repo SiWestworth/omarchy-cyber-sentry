@@ -62,9 +62,10 @@ tmp=$("$SENTRY_BIN_MKTEMP" "$tmp_dir/.sbom.XXXXXXXX") || die "can't write to $tm
 trap '"$SENTRY_BIN_RM" -f "$tmp"' EXIT
 
 printf '%s' "$pkgs" | "$SENTRY_BIN_JQ" -R -s \
-  --arg foreign "$foreign" --argjson arch "$arch_json" \
+  --arg foreign "$foreign" --slurpfile arch <(printf '%s' "$arch_json") \
   --arg serial "urn:uuid:$(</proc/sys/kernel/random/uuid)" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
-  ($foreign | split("\n") | map(select(length > 0)) | map({(.): true}) | add // {}) as $isForeign
+  ($arch[0]) as $arch   # (a file: one argument may not be over 128 KB)
+  | ($foreign | split("\n") | map(select(length > 0)) | map({(.): true}) | add // {}) as $isForeign
   | [ split("\n")[] | select(length > 0) | split("\t")
       | {name: .[0], version: .[1], arch: (.[2] // ""), url: (.[3] // ""), lic: ((.[4] // "") | split("\u001f") | map(select(length > 0)))} ]
   | map(. + {ref: ("pkg:alpm/arch/" + (.name | @uri) + "@" + (.version | @uri) + (if .arch != "" then "?arch=" + .arch else "" end))}) as $p
