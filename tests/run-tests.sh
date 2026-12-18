@@ -1480,6 +1480,28 @@ t "exploited-fetch: too many missing pages falls back to the saved list as stale
 envq2=$(new_env); chmod 700 "$envq2"
 qj4=$(XDG_RUNTIME_DIR="$envq2" SENTRY_TEST_EUVD_URL="https://127.0.0.1:9/x" ./exploited-fetch 2>/dev/null)
 t "exploited-fetch: offline with nothing saved is an error" jq -e '.ok == false' <<<"$qj4"
+# Page counts go into bash arithmetic, which runs a command hidden in a value.
+# "page" is a variable the script has set, so set -u doesn't stop the payload.
+envq3=$(new_env); mkdir -p "$envq3/pages"
+inj() { printf 'page[$(touch %s/ran-%s)]' "$envq3" "$1"; }
+bad_feed() { # name; runs with a fresh cache so nothing saved can stand in
+  mkdir -p "$envq3/rt-$1"; chmod 700 "$envq3/rt-$1"
+  XDG_RUNTIME_DIR="$envq3/rt-$1" SENTRY_TEST_EXPLOITED_DIR="$envq3/pages" VULNCHECK_TOKEN=test ./exploited-fetch --force 2>/dev/null
+}
+echo '{"_meta":{"total_pages":1},"data":[{"cve":["CVE-2026-1"]}]}' >"$envq3/pages/vulncheck-1.json"
+jq -cn --arg x "$(inj total)" '{total: $x, items: [{aliases: "CVE-2026-2"}]}' >"$envq3/pages/euvd-0.json"
+qj5=$(bad_feed total)
+t "exploited-fetch: a command hidden in EUVD's total is never run" test ! -e "$envq3/ran-total"
+t "exploited-fetch: an EUVD total that isn't a number is an error, the other list still loads" jq -e '.ok == true and .sources == {euvd: "error", vulncheck: "ok"}' <<<"$qj5"
+for v in -1 1.5 '"08"' 99999999999999999999 '[1]'; do
+  echo "{\"total\":$v,\"items\":[{\"aliases\":\"CVE-2026-2\"}]}" >"$envq3/pages/euvd-0.json"
+  t "exploited-fetch: EUVD total $v is refused" jq -e '.sources.euvd == "error"' <<<"$(bad_feed "v${v//[^0-9]/_}")"
+done
+echo '{"total":1,"items":[{"aliases":"CVE-2026-2"}]}' >"$envq3/pages/euvd-0.json"
+jq -cn --arg x "$(inj pages)" '{_meta: {total_pages: $x}, data: [{cve: ["CVE-2026-1"]}]}' >"$envq3/pages/vulncheck-1.json"
+qj6=$(bad_feed pages)
+t "exploited-fetch: a command hidden in VulnCheck's page count is never run" test ! -e "$envq3/ran-pages"
+t "exploited-fetch: a VulnCheck page count that isn't a number is an error, the other list still loads" jq -e '.ok == true and .sources == {euvd: "ok", vulncheck: "error"}' <<<"$qj6"
 t "exploited-fetch: the token is never put on a command line" bash -c "! grep -nE '^[^#]*curl[^|]*\\\$token' exploited-fetch && grep -q 'H @-' exploited-fetch"
 
 echo
@@ -1559,6 +1581,17 @@ t "binaudit-fetch: the plugin's own private patterns keep a module from being se
 t "binaudit-fetch: skipped private modules are counted" jq -e '.skippedPrivate == 3' <<<"$bj"
 t "binaudit-fetch: Go programs too old to read are listed, not silently dropped" \
   jq -e '(.unchecked | sort) == ["~/.local/bin/ancientgo", "~/.local/bin/oldgo"] and ([.findings[].program] | index("oldgo") | not)' <<<"$bj"
+# A section name with spaces can pose as readelf's offset and size columns, and
+# bash arithmetic would run a command hidden there. The file is never started.
+mkdir -p "$envb/evil" "$envb/evil-rt"; chmod 700 "$envb/evil-rt"
+evil_elf() { objcopy --add-section "$2=$envb/parts/pad" /usr/bin/true "$envb/evil/$1"; chmod +x "$envb/evil/$1"; }
+evil_elf offset ".dep-v0 PROGBITS 0 0+PATH[\$(touch\${IFS}$envb/ran-offset)] 10"
+evil_elf size ".go.buildinfo PROGBITS 0 10 0+PATH[\$(touch\${IFS}$envb/ran-size)]"
+ej=$(XDG_RUNTIME_DIR="$envb/evil-rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/evil-st" SENTRY_TEST_BIN_DIRS="$envb/evil" \
+  SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch --force 2>/dev/null)
+t "binaudit-fetch: a command hidden in a section's offset is never run" test ! -e "$envb/ran-offset"
+t "binaudit-fetch: a command hidden in a section's size is never run" test ! -e "$envb/ran-size"
+t "binaudit-fetch: files with forged section names don't break the check" jq -e '.ok == true' <<<"$ej"
 : >"$envb/body.log"
 SENTRY_SKIP_PRIVATE=0 XDG_RUNTIME_DIR="$envb/rt" SENTRY_TEST_HOME="$envb/home" SENTRY_TEST_STATE_DIR="$envb/st" SENTRY_TEST_BIN_DIRS="$B" \
   SENTRY_TEST_OSV_RESPONDER="$envb/responder" SENTRY_TEST_OSV_DETAILS_DIR="$O" ./binaudit-fetch >/dev/null 2>&1

@@ -132,7 +132,10 @@ section() { # file name
   local off size
   read -r off size < <("$BIN_READELF" -S -W "$1" 2>/dev/null | "$BIN_AWK" -v s="$2" '
     { for (i = 1; i <= NF; i++) if ($i == s) { for (j = i; j <= NF; j++) if ($j ~ /^[A-Z]+BITS$/) { print $(j + 2), $(j + 3); exit } } }')
-  [[ -n $off && -n $size ]] || return 1
+  # Whoever built the file chose its section names, and a name with spaces can
+  # pose as these columns. Bash arithmetic runs commands hidden in a value, so
+  # only plain hex numbers go further.
+  [[ $off =~ ^[0-9a-f]{1,15}$ && $size =~ ^[0-9a-f]{1,15}$ ]] || return 1
   "$BIN_TAIL" -c +$((16#$off + 1)) "$1" 2>/dev/null | "$SENTRY_BIN_HEAD" -c $((16#$size))
 }
 

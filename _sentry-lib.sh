@@ -138,6 +138,13 @@ sentry_safe_regular_file() {
   return 0
 }
 
+# True if $1 is a plain whole number of up to 9 digits. Anything read from a
+# feed or file must pass this before it is used in (( )), $(( )) or [[ -gt ]]:
+# bash evaluates the text there, and x[$(command)] would run the command.
+sentry_is_count() {
+  [[ $1 =~ ^(0|[1-9][0-9]{0,8})$ ]]
+}
+
 # True if $1 (a cache file) is missing/empty or older than $2 seconds — i.e.
 # the caller should refetch rather than serve the cache as-is.
 sentry_needs_refresh() {
