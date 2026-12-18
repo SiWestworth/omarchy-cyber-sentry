@@ -398,6 +398,12 @@ can't stall the bar's refresh cycle. Both Trivy and the container runtime are
 independently optional — the tab reports "Trivy isn't installed" or "no
 images to scan" rather than erroring when either is missing.
 
+Images are read only from the local Docker, Podman and containerd stores.
+Trivy's own default is to ask a registry (Docker Hub unless the name says
+otherwise) about an image it can't open locally, which would send the name of
+a private image, so that is turned off, as are its usage data and version
+check. Trivy still downloads its vulnerability database.
+
 ## Exposure trend
 
 A small sparkline in the panel header tracks the affected-package badge count
@@ -551,6 +557,25 @@ completely clean uninstall.
 - The correlation logic runs in the bash script itself, not in QML or JavaScript. This keeps the panel lightweight and the logic auditable.
 - `vercmp` (from `pacman`) handles Arch's epoch and pkgrel conventions correctly.
 - The panel renders rows sorted by severity (highest first) in the System and Dev tabs, by date added (newest first) in the Exploited/Recent/Alerts tabs, and alphabetically (AUR and Flatpak entries mixed together) in the Foreign tab.
+
+## What leaves your machine
+
+Most checks download a whole public list and compare it here, which tells the
+server nothing about your machine. These are the only requests that carry
+anything else. All go over HTTPS.
+
+| Sent | To | When |
+| ---|---|---|
+| Names and versions of pip, npm, cargo and Go packages, and of the Go modules and Rust crates built into your programs, only where a public origin is confirmed, unless you change the privacy settings (see the Dev tab sections) | OSV.dev | Each Dev tab check |
+| IDs of the advisories found, and of their aliases | OSV.dev | After a match |
+| IDs of CVEs that concern your installed packages (never the package names) | cve.org, then OSV.dev and NVD if needed | To see whether your version is already fixed; answers are kept for 7 days |
+| The CVE ID you click | cve.org | When you open its details |
+| Every CVE ID in the Arch tracker and CISA KEV, not just yours | FIRST.org (EPSS) | Each refresh |
+| Your VulnCheck token, if you set one | VulnCheck | Daily |
+
+Arch, AUR, Flatpak and extension names, file paths and container image names
+are never sent. If installed, `fwupd`, Trivy and `govulncheck` download their
+own databases.
 
 ## When a check fails
 

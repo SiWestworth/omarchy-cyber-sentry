@@ -163,6 +163,7 @@ for pair in "Chromium:.config/chromium" "Brave:.config/BraveSoftware/Brave-Brows
       n=$((n + 1))
       [[ $loc == 4 || $loc == 8 ]] || continue
       case $path in
+        */../*|*/..) ;;   # not really inside the folder it starts with
         /usr/*|/opt/*|"$H"/.local/share/omarchy/*) continue ;;
       esac
       finding sideloaded "$browser" "$id" "" "${name:-Unnamed extension} is loaded from $path, outside the store — check you put it there"
@@ -194,11 +195,11 @@ for pair in "Firefox:.mozilla/firefox" "LibreWolf:.librewolf" "Zen:.zen" "Floorp
   summary+=$("$SENTRY_BIN_JQ" -cn --arg e "$browser" --argjson n "$n" '{kind:"browser", name:$e, count:$n}')$'\n'
 done
 
-printf '%s' "$findings" | "$SENTRY_BIN_JQ" -sc --arg sum "$summary" --argjson mal "$malicious" \
+printf '%s' "$findings" | "$SENTRY_BIN_JQ" -sc --arg sum "$summary" --slurpfile mal <(printf '%s' "$malicious") \
   --argjson stale "$stale" --argjson listOk "$list_ok" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
   ($sum | split("\n") | map(select(length > 0) | fromjson)) as $s
   | {ok: true, source: "ext", checkedAt: $at, stale: $stale, listOk: $listOk,
-     failed: (if $listOk then 0 else 1 end), listSize: ($mal | length),
+     failed: (if $listOk then 0 else 1 end), listSize: ($mal[0] | length),
      count: length, bad: (map(select(.kind == "malicious" or .kind == "hidden-code")) | length),
      editors: [$s[] | select(.kind == "editor") | {editor: .name, count}],
      browsers: [$s[] | select(.kind == "browser") | {browser: .name, count}],

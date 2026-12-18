@@ -74,13 +74,7 @@ sentry_safe_regular_file "$CACHE_FILE" || die "cache file is not safe to read"
 
 cutoff=""
 if [[ -n $RECENT_DAYS && $RECENT_DAYS =~ ^[0-9]+$ ]]; then
-  cutoff=$("$SENTRY_BIN_DATE" -u -d "$RECENT_DAYS days ago" +%Y-%m-%d 2>/dev/null || "$SENTRY_BIN_DATE" -u -v-"$RECENT_DAYS"d +%Y-%m-%d 2>/dev/null || "")
-fi
-
-if [[ -n $cutoff ]]; then
-  filter=".vulnerabilities[] | select(.dateAdded >= \"$cutoff\")"
-else
-  filter=".vulnerabilities[]"
+  cutoff=$("$SENTRY_BIN_DATE" -u -d "$RECENT_DAYS days ago" +%Y-%m-%d 2>/dev/null || "$SENTRY_BIN_DATE" -u -v-"$RECENT_DAYS"d +%Y-%m-%d 2>/dev/null)
 fi
 
 out=$("$SENTRY_BIN_JQ" -c --arg cutoff "$cutoff" \
