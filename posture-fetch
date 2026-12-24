@@ -344,6 +344,15 @@ persistence_entries() {
         "$SENTRY_BIN_GREP" -hE '^[[:space:]]*exec(-once)?[[:space:]]*=' "$f" 2>/dev/null |
           "$SENTRY_BIN_SED" -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^/hyprland /'
       done
+      # Lua config: every line that starts a program. Key bindings, which only
+      # run when pressed, use hl.dsp.exec_cmd(…) and are left out unless
+      # the line dispatches it at once.
+      "$BIN_FIND" "$HOME/.config/hypr" -maxdepth 3 -name '*.lua' -type f 2>/dev/null | "$SENTRY_BIN_SORT" | while IFS= read -r f; do
+        "$BIN_AWK" '
+          /^[ \t]*--/ { next }
+          { t = $0; if (t !~ /dispatch/) gsub(/dsp\.exec_cmd/, "", t) }
+          t ~ /exec_cmd|exec_once|launch_on_start|os\.execute|io\.popen/ { gsub(/^[ \t]+|[ \t\r]+$/, ""); print "hyprland " $0 }' "$f" 2>/dev/null
+      done
     fi
   } | "$BIN_AWK" '
     NR == FNR { own[$0] = 1; next }

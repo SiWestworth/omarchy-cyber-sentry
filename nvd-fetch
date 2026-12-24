@@ -6,7 +6,8 @@
 #
 # Fetches CVEs published in the last N days (default 7) with CVSS v3.1/v4.0
 # severity of High or Critical. Rate-limited to 5 req/30s (unauthenticated),
-# which fits our 30-minute poll cadence.
+# which fits our 30-minute poll cadence. NVD lists oldest first, so when a
+# severity has more than MAX_RESULTS the last page is fetched: the newest ones.
 #
 # Prints {"ok":true,"source":"nvd","count":N,"checkedAt":...,"cves":[...]}
 # or {"ok":false,"error":"..."} — exiting 0 either way.
@@ -63,6 +64,13 @@ if [[ ${1:-} == "--force" ]] || needs_refresh; then
     raw=$("$SENTRY_BIN_CURL" -fsSL --max-time 30 --max-filesize "$MAX_BYTES" \
       "${SENTRY_CURL_HTTPS_ONLY[@]}" \
       -A "$UA" "$url" 2>/dev/null)
+    total=$(printf '%s' "$raw" | "$SENTRY_BIN_JQ" -r '.totalResults // 0' 2>/dev/null)
+    if sentry_is_count "$total" && (( total > MAX_RESULTS )); then
+      "$SENTRY_BIN_SLEEP" 7
+      raw=$("$SENTRY_BIN_CURL" -fsSL --max-time 30 --max-filesize "$MAX_BYTES" \
+        "${SENTRY_CURL_HTTPS_ONLY[@]}" \
+        -A "$UA" "$url&startIndex=$((total - MAX_RESULTS))" 2>/dev/null)
+    fi
 
     batch=""
     if [[ -n $raw ]]; then

@@ -2506,10 +2506,11 @@ Panel {
                 onSelected: root.openCveDetail(modelData)
               }
 
-              // Programs that were not fully checked (old Go, private modules).
+              // What was not fully checked (package limit, old Go, private modules).
               footer: Text {
                 textFormat: Text.PlainText
-                readonly property string note: root.binauditEnabled ? SentryModel.programNote(root.binParsed) : ""
+                readonly property string note: [root.osvEnabled ? SentryModel.osvLimitNote(root.osvParsed) : "",
+                  root.binauditEnabled ? SentryModel.programNote(root.binParsed) : ""].filter(function(s) { return s !== "" }).join("\n")
                 visible: note !== ""
                 width: osvList.width
                 height: visible ? implicitHeight + Style.space(8) : 0

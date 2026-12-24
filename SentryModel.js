@@ -871,10 +871,14 @@ function extChecks(extParsed) {
     .filter(function(e) { return e.count > 0 })
     .map(function(e) { return e.count + " " + (e.editor || e.browser) })
   if (parts.length === 0) return rows
+  var unfinished = Array.isArray(extParsed.incomplete) ? extParsed.incomplete.map(String) : []
   var listNote = extParsed.listOk === false
     ? "Microsoft's malicious-extension list couldn't be downloaded, so only the hidden-code check ran"
-    : "none on Microsoft's list of " + extParsed.listSize + " malicious extensions" + (rows.length === 0 ? ", no hidden code" : "")
-  rows.unshift({ id: "ext:summary", label: "Extensions", status: extParsed.listOk === false ? "unknown" : (rows.length > 0 ? "info" : "ok"),
+    : "none on Microsoft's list of " + extParsed.listSize + " malicious extensions" + (rows.length === 0 && unfinished.length === 0 ? ", no hidden code" : "")
+  if (unfinished.length > 0)
+    listNote += ". Not fully scanned for hidden code: " + unfinished.slice(0, 5).join(", ")
+      + (unfinished.length > 5 ? " and " + (unfinished.length - 5) + " more" : "")
+  rows.unshift({ id: "ext:summary", label: "Extensions", status: extParsed.listOk === false || unfinished.length > 0 ? "unknown" : (rows.length > 0 ? "info" : "ok"),
     detail: "Checked " + parts.join(", ") + ": " + listNote })
   return rows
 }
@@ -911,8 +915,11 @@ function pkgbuildChecks(parsed) {
 // integrity-fetch result as Host-tab rows.
 var INTEGRITY_SETUP = "sudo ~/.config/omarchy/plugins/cyber.sentry/integrity-install"
 function integrityChecks(parsed) {
-  if (!parsed || parsed.ok !== true) return []
+  if (!parsed) return []
   var label = "Package file integrity"
+  // Said in the tab too: a missing row would look like nothing to report.
+  if (parsed.ok !== true)
+    return [{ id: "integrity", label: label, status: "unknown", detail: "Not checked: " + (sourceError(parsed) || "the result can't be read") }]
   if (parsed.available === false)
     return [{ id: "integrity", label: label, status: "info",
       detail: "Not set up: it checks every installed file against pacman's records weekly, which needs root. To set it up, run: " + INTEGRITY_SETUP }]
@@ -941,6 +948,12 @@ function integrityChecks(parsed) {
       detail: "No program, library or boot files changed (checked " + when + ")" + (notes.length ? ". Also: " + notes.join(", ") : "") })
   }
   return rows
+}
+
+// Dev tab note when there were more packages than one check looks up.
+function osvLimitNote(parsed) {
+  var n = sourceOk(parsed) ? Number(parsed.overLimit) || 0 : 0
+  return n > 0 ? n + (n === 1 ? " package was" : " packages were") + " not checked: only the first " + parsed.scanned + " are looked up." : ""
 }
 
 function osvRows(rows) {
@@ -1241,7 +1254,7 @@ function sourceOk(parsed) {
 function sourceState(parsed) {
   if (!sourceOk(parsed)) return "error"
   if (parsed.stale === true) return "stale"
-  if (parsed.failed > 0) return "partial"
+  if (parsed.failed > 0 || parsed.overLimit > 0) return "partial"
   return "ok"
 }
 

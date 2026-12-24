@@ -28,7 +28,8 @@
 # SENTRY_OSV_UNCONFIRMED=1 sends them anyway (packages known to be private
 # are still held back).
 #
-# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"skippedUnconfirmed":N,"findings":[...]}
+# Prints {"ok":true,"source":"osv","count":N,"checkedAt":...,"scanned":N,"skippedPrivate":N,"skippedUnconfirmed":N,"overLimit":N,"findings":[...]}
+# overLimit: packages left out because there are more than MAX_PACKAGES.
 # or {"ok":false,"error":"..."} — exiting 0 either way.
 
 set -uo pipefail
@@ -293,8 +294,11 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   packages=(${kept[@]+"${kept[@]}"})
 
   # Dedupe (ecosystem+name+version) and cap.
+  over_limit=0
   if [[ ${#packages[@]} -gt 0 ]]; then
-    mapfile -t packages < <(printf '%s\n' "${packages[@]}" | "$SENTRY_BIN_SORT" -u | "$SENTRY_BIN_HEAD" -n "$MAX_PACKAGES")
+    mapfile -t packages < <(printf '%s\n' "${packages[@]}" | "$SENTRY_BIN_SORT" -u)
+    (( ${#packages[@]} > MAX_PACKAGES )) && over_limit=$(( ${#packages[@]} - MAX_PACKAGES ))
+    packages=("${packages[@]:0:$MAX_PACKAGES}")
   fi
 
   scanned=${#packages[@]}
@@ -353,8 +357,8 @@ if [[ ${1:-} == --force ]] || sentry_needs_refresh "$CACHE_FILE" "$TTL" ||
   [[ -n $all ]] || all="[]"
 
   printf '%s' "$all" | "$SENTRY_BIN_JQ" -c --arg checked "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" \
-    --argjson scanned "$scanned" --argjson failed "$failed" --argjson skipped "$skipped_private" --argjson unconf "$skipped_unconfirmed" \
-    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, skippedPrivate:$skipped, skippedUnconfirmed:$unconf, findings:.}' > "$tmp" 2>/dev/null
+    --argjson scanned "$scanned" --argjson failed "$failed" --argjson skipped "$skipped_private" --argjson unconf "$skipped_unconfirmed" --argjson over "$over_limit" \
+    '{ok:true, source:"osv", count:length, checkedAt:$checked, scanned:$scanned, failed:$failed, skippedPrivate:$skipped, skippedUnconfirmed:$unconf, overLimit:$over, findings:.}' > "$tmp" 2>/dev/null
 
   [[ -s $tmp ]] && "$SENTRY_BIN_MV" -f "$tmp" "$CACHE_FILE"
   # A partial scan is shown now but retried at the next refresh.
