@@ -13,7 +13,9 @@
 #                Emoji use them one at a time, so long runs are rare. Matched
 #                with jq's Unicode regex (grep -P can't be relied on: Omarchy's
 #                grep is ugrep). Results are kept per extension folder and
-#                its modification time, so only new versions are rescanned.
+#                its modification time, so only new versions are rescanned. A
+#                scan that runs out of time is reported in "incomplete" (and
+#                "failed"), never as clean, and is tried again next time.
 # Browsers:
 #   sideloaded   a Chromium/Brave/Chrome extension loaded unpacked or from the
 #                command line from outside the system and Omarchy folders
@@ -24,7 +26,7 @@
 #
 # Usage: ext-fetch [--force]
 # Prints {"ok":true,"source":"ext","count":N,"bad":N,"listSize":N,"stale":bool,
-#         "editors":[{editor,count}],"browsers":[{browser,count}],"findings":[...]}
+#         "incomplete":[ids],"editors":[{editor,count}],"browsers":[{browser,count}],"findings":[...]}
 # or {"ok":false,"error":"..."} — exiting 0 either way.
 
 set -uo pipefail
@@ -36,7 +38,9 @@ readonly LIST="$CACHE_DIR/ext-malicious.json"
 readonly TTL=86400
 readonly MAX_BYTES=8388608
 readonly H="${SENTRY_TEST_HOME:-$HOME}"
-readonly SCANNED="$CACHE_DIR/ext-scanned.tsv"
+readonly SCANNED="$CACHE_DIR/ext-scanned-v2.tsv"   # v2: unfinished scans are no longer saved as clean
+readonly SCAN_SECONDS=60   # per extension
+readonly SCAN_TOTAL=150   # for all of them (the panel stops this script at 240)
 readonly BIN_FIND=/usr/bin/find
 
 source "${BASH_SOURCE[0]%/*}/_sentry-lib.sh"
@@ -82,9 +86,10 @@ declare -A prev_mtime=() prev_hit=()
 if sentry_safe_regular_file "$SCANNED"; then
   while IFS=$'\t' read -r f m h; do [[ -n $f ]] && { prev_mtime[$f]=$m; prev_hit[$f]=$h; }; done < "$SCANNED"
 fi
-scanned_out=""
+scanned_out="" incomplete=""
 
-# folder → first file holding hidden code, relative to the folder, or nothing
+# folder → first file holding hidden code, relative to the folder, or nothing.
+# Returns 1 when the folder could not be scanned to the end.
 scan_hidden() {
   local loc=$1 m
   m=$("$SENTRY_BIN_STAT" -c %Y "$loc" 2>/dev/null) || return 0
@@ -92,10 +97,14 @@ scan_hidden() {
     scanned_out+="$loc"$'\t'"$m"$'\t'"${prev_hit[$loc]}"$'\n'
     printf '%s' "${prev_hit[$loc]}"; return 0
   fi
-  local hit
-  hit=$("$SENTRY_BIN_TIMEOUT" 60 "$BIN_FIND" "$loc" -type f \( -name '*.js' -o -name '*.cjs' -o -name '*.mjs' \) \
+  local hit rc left=$((SCAN_TOTAL - SECONDS))
+  (( left > 0 )) || return 1
+  (( left < SCAN_SECONDS )) || left=$SCAN_SECONDS
+  hit=$("$SENTRY_BIN_TIMEOUT" "$left" "$BIN_FIND" "$loc" -type f \( -name '*.js' -o -name '*.cjs' -o -name '*.mjs' \) \
       -size -20M -exec "$SENTRY_BIN_JQ" -rR --arg re "$HIDDEN" 'select(test($re)) | input_filename' {} + 2>/dev/null |
-    "$SENTRY_BIN_HEAD" -n1)
+    "$SENTRY_BIN_HEAD" -n1; exit "${PIPESTATUS[0]}"); rc=$?
+  # (A hit ends the search early, so only an empty answer needs a clean finish.)
+  [[ -n $hit ]] || (( rc == 0 )) || return 1
   hit=${hit#"$loc"/}
   scanned_out+="$loc"$'\t'"$m"$'\t'"$hit"$'\n'
   printf '%s' "$hit"
@@ -129,7 +138,7 @@ for pair in "VS Code:.vscode" "VS Code Insiders:.vscode-insiders" "Code - OSS:.v
     [[ $loc == /* ]] || loc="$dir/$loc"
     if [[ -d $loc ]] && ! [[ -L $loc ]]; then
       # Runs in this shell (not $(...)) so scanned_out keeps what it learned.
-      scan_hidden "$loc" > "$CACHE_DIR/.ext-hit" 2>/dev/null
+      scan_hidden "$loc" > "$CACHE_DIR/.ext-hit" 2>/dev/null || incomplete+="$id"$'\n'
       hit=$(<"$CACHE_DIR/.ext-hit")
       [[ -n $hit ]] && finding hidden-code "$editor" "$id" "$version" "Hidden invisible-character code (GlassWorm technique) in $hit"
     fi
@@ -196,10 +205,12 @@ for pair in "Firefox:.mozilla/firefox" "LibreWolf:.librewolf" "Zen:.zen" "Floorp
 done
 
 printf '%s' "$findings" | "$SENTRY_BIN_JQ" -sc --arg sum "$summary" --slurpfile mal <(printf '%s' "$malicious") \
-  --argjson stale "$stale" --argjson listOk "$list_ok" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
-  ($sum | split("\n") | map(select(length > 0) | fromjson)) as $s
+  --argjson stale "$stale" --argjson listOk "$list_ok" --arg inc "$incomplete" --arg at "$("$SENTRY_BIN_DATE" -u +%FT%TZ)" '
+  ($inc | split("\n") | map(select(length > 0)) | unique) as $inc
+  | ($sum | split("\n") | map(select(length > 0) | fromjson)) as $s
   | {ok: true, source: "ext", checkedAt: $at, stale: $stale, listOk: $listOk,
-     failed: (if $listOk then 0 else 1 end), listSize: ($mal[0] | length),
+     incomplete: $inc,
+     failed: ((if $listOk then 0 else 1 end) + ($inc | length)), listSize: ($mal[0] | length),
      count: length, bad: (map(select(.kind == "malicious" or .kind == "hidden-code")) | length),
      editors: [$s[] | select(.kind == "editor") | {editor: .name, count}],
      browsers: [$s[] | select(.kind == "browser") | {browser: .name, count}],

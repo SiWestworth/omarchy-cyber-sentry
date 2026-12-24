@@ -22,6 +22,9 @@
 # root can edit it too; this catches tampering by anything less, and by
 # careless scripts.
 #
+# If pacman itself fails, the result is {"ok":false,"error":...} and the exit
+# status is 1: nothing was checked, which is not the same as nothing changed.
+#
 # Usage: integrity-check [--out FILE]   (default /var/lib/cyber-sentry/integrity.json)
 
 set -uo pipefail
@@ -40,14 +43,16 @@ tmp=$(/usr/bin/mktemp "$dir/.integrity.XXXXXXXX") || exit 1
 trap '/usr/bin/rm -f "$tmp"' EXIT
 
 # Problems go to stderr ("warning: …"), config files to stdout ("backup
-# file: …"); the per-package totals on stdout are not needed. Exit status is
-# non-zero whenever anything differs, so it is only recorded.
+# file: …"). Exit status is 1 whenever anything differs, but also when pacman
+# can't start, so a finished check is told by its per-package totals on stdout
+# ("bash: 180 total files, 0 altered files"). Above 1 it was stopped part-way.
 raw=$("$pacman_bin" -Qkk 2>&1)
 rc=$?
 
 printf '%s\n' "$raw" | /usr/bin/awk -v started="$started" -v rc="$rc" '
   function jesc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\001-\037\177]/, "?", s); return s }
   /^backup file:/ { next }
+  /^[^ ]+: [0-9]+ total files?, / { totals++; next }
   /^warning: / {
     line = substr($0, 10)
     i = index(line, ": "); if (!i) next
@@ -69,6 +74,10 @@ printf '%s\n' "$raw" | /usr/bin/awk -v started="$started" -v rc="$rc" '
     seen[key] = why; order[++n] = key
   }
   END {
+    if (rc > 1 || !totals) {
+      printf "{\"ok\":false,\"source\":\"integrity\",\"checkedAt\":\"%s\",\"pacmanExit\":%d,\"error\":\"pacman could not finish the check, so no files were verified\"}\n", started, rc
+      exit
+    }
     printf "{\"ok\":true,\"source\":\"integrity\",\"checkedAt\":\"%s\",\"pacmanExit\":%d,\"files\":[", started, rc
     c = 0
     for (j = 1; j <= n; j++) {
@@ -81,3 +90,4 @@ printf '%s\n' "$raw" | /usr/bin/awk -v started="$started" -v rc="$rc" '
 
 /usr/bin/chmod 0644 "$tmp" && /usr/bin/mv -f "$tmp" "$out"
 trap - EXIT
+! /usr/bin/grep -q '^{"ok":false' "$out"

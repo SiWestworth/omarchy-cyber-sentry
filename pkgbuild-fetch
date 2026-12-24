@@ -14,13 +14,17 @@
 #
 # Patterns (each a warning unless noted):
 #   pipe-to-shell     curl/wget output run by a shell (piped in, sh -c "$(curl …)",
-#                     or bash/source <(curl …))
+#                     or bash/source <(curl …)), by any path or through sudo or
+#                     env, or by python/perl/ruby/node reading the script
 #   hidden-code       base64 decoding, or eval of a command's output
 #   paste-host        pastebin, transfer.sh, termbin, ngrok, Discord webhooks/CDN
 #   raw-ip            a download from a bare IP address
 #   inline-script     python -c / perl -e running network code
-#   install-download  the root install script downloads something
-#   build-download    the build downloads outside its checked sources (a note)
+#   install-download  the root install script downloads something, or installs
+#                     npm or pip packages
+#   build-download    the build downloads outside its checked sources, or installs
+#                     an npm or pip package by name (a note)
+# A command split over lines (ending in \ or |) is read as one.
 #
 # Usage: pkgbuild-fetch
 # Prints {"ok":true,"source":"pkgbuild","count":N,"packages":N,"withBuildScript":N,
@@ -47,17 +51,39 @@ scan() {
   # One awk pass; comments are dropped so a commented-out line can't fire.
   local out
   out=$("$BIN_AWK" -v root="$root" '
-    function hit(kind, status) { printf "%s\t%s\t%d\t%s\n", kind, status, FNR, substr(line, 1, 160) }
+    BEGIN {
+      # After a single "|": sudo/env/… with their options, then a program by any path.
+      pipe = "(curl|wget).*[^|]\\|&?[ \t]*(([^ \t|;&]*/)?(sudo|doas|env|command|exec|nohup)[ \t]+((-[ugC][ \t]+[^ \t]+|-[^ \t]+|[A-Za-z_][A-Za-z0-9_]*=[^ \t]*)[ \t]+)*)*([^ \t|;&]*/)?"
+      shell = pipe "(ba|z|da|k|a|fi)?sh([ \t;&|)\"`]|$)"
+      # These also read data (python3 -c …, -m json.tool): only bare or "-" runs it.
+      interp = pipe "(python[0-9.]*|perl|ruby|node)([ \t]+-)?[ \t]*([;&|)\"`]|$)"
+      pkgs = "(^|[^A-Za-z0-9_-])((npm|pnpm|bun|pip[0-9.]*)[ \t]+(install|i|add)|yarn[ \t]+(global[ \t]+)?add)"
+    }
+    function hit(kind, status) {
+      gsub(/[ \t]+/, " ", line)
+      printf "%s\t%s\t%d\t%s\n", kind, status, start, substr(line, 1, 160)
+    }
     {
-      line = $0; code = $0; sub(/(^|[ \t])#.*/, "", code)
-      if (code ~ /(curl|wget)[^|]*\|[ \t]*(sudo[ \t]+)?(ba|z|da|k)?sh([ \t]|$)/ ||
+      part = $0; sub(/(^|[ \t])#.*/, "", part)
+      if (buf == "" && !joined) { start = FNR; line = $0 } else line = line " " $0
+      if (part ~ /\\$/) { sub(/\\$/, " ", part); buf = buf part; joined = 1; next }
+      if (part ~ /[^|]\|[ \t]*$/) { buf = buf part " "; joined = 1; next }
+      code = buf part; buf = ""; joined = 0; check()
+    }
+    END { if (joined) { code = buf; check() } }
+    function check() {
+      if (code ~ shell || code ~ interp ||
           code ~ /(ba|z|da|k)?sh[ \t]+-c[ \t]+["'\'']?\$\([ \t]*(curl|wget)/ ||
-          code ~ /((ba|z|da|k)?sh|source|\.)[ \t]+<\([ \t]*(curl|wget)/) { hit("pipe-to-shell", "warn"); next }
-      if (code ~ /base64[ \t]+(-d|--decode)/ || code ~ /eval[ \t]+"?\$\(/) { hit("hidden-code", "warn"); next }
-      if (code ~ /(pastebin\.com|paste\.ee|transfer\.sh|termbin\.com|ngrok\.(io|app)|discord(app)?\.com\/api\/webhooks|cdn\.discordapp\.com)/) { hit("paste-host", "warn"); next }
-      if (code ~ /https?:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) { hit("raw-ip", "warn"); next }
-      if (code ~ /(python[0-9.]*[ \t]+-c|perl[ \t]+-e).*(urllib|requests|socket|http|LWP|IO::Socket)/) { hit("inline-script", "warn"); next }
-      if (code ~ /(^|[^A-Za-z0-9_-])(curl|wget)[ \t]/) { hit(root == "1" ? "install-download" : "build-download", root == "1" ? "warn" : "info"); next }
+          code ~ /((ba|z|da|k)?sh|source|\.)[ \t]+<\([ \t]*(curl|wget)/) { hit("pipe-to-shell", "warn"); return }
+      if (code ~ /base64[ \t]+(-d|--decode)/ || code ~ /eval[ \t]+"?\$\(/) { hit("hidden-code", "warn"); return }
+      if (code ~ /(pastebin\.com|paste\.ee|transfer\.sh|termbin\.com|ngrok\.(io|app)|discord(app)?\.com\/api\/webhooks|cdn\.discordapp\.com)/) { hit("paste-host", "warn"); return }
+      if (code ~ /https?:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) { hit("raw-ip", "warn"); return }
+      if (code ~ /(python[0-9.]*[ \t]+-c|perl[ \t]+-e).*(urllib|requests|socket|http|LWP|IO::Socket)/) { hit("inline-script", "warn"); return }
+      # Plain "npm install" in a build fetches what its lockfile lists, which is
+      # normal; a package named on the command line is not in any lockfile.
+      if (code ~ /(^|[^A-Za-z0-9_-])(curl|wget)[ \t]/ ||
+          code ~ (pkgs (root == "1" ? "([ \t;&|)]|$)" : "([ \t]+-[^ \t]+)*[ \t]+[@A-Za-z0-9]")))
+        hit(root == "1" ? "install-download" : "build-download", root == "1" ? "warn" : "info")
     }' "$file" 2>/dev/null)
   local kind status lineno text
   while IFS=$'\t' read -r kind status lineno text; do

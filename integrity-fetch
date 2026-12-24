@@ -26,6 +26,11 @@ fi
 # Must be written by root, or anyone could fake an all-clear.
 [[ -n ${SENTRY_TEST_INTEGRITY_FILE:-} || $("$SENTRY_BIN_STAT" -c %u "$RESULT") == 0 ]] || die "the saved result isn't owned by root"
 
+# A check that didn't finish verified nothing. (Root copies installed before
+# this was reported say ok:true, with pacman's exit status above 1.)
+"$SENTRY_BIN_JQ" -e 'type == "object" and (.ok == false or ((.pacmanExit // 0) > 1))' "$RESULT" >/dev/null 2>&1 &&
+  die "pacman could not finish the last check, so no files were verified (journalctl -u cyber-sentry-integrity)"
+
 now=$("$SENTRY_BIN_DATE" +%s)
 mtime=$("$SENTRY_BIN_STAT" -c %Y "$RESULT" 2>/dev/null || echo 0)
 "$SENTRY_BIN_JQ" -c --argjson age "$(( (now - mtime) / 86400 ))" '

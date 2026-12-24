@@ -189,7 +189,7 @@ second:
 | Kernel hardening | Standard protections switched off (`fs.protected_*`, `ptrace_scope`). Lockdown and `kptr_restrict` are suggestions only |
 | SSH server | Only when sshd is running: password or root logins allowed. Reads drop-ins first, the way sshd does |
 | Malware leftovers | The `rat-agent` service from the July 2025 AUR malware, or a non-empty `/etc/ld.so.preload` (**bad**) |
-| Autostart entries | Services, autostart files, pacman hooks, `profile.d` scripts and Hyprland `exec`/`exec-once` lines that are new since you last accepted. Files a package installed are left out. The first run records what is there; **Accept** marks new entries as yours |
+| Autostart entries | Services, autostart files, pacman hooks, `profile.d` scripts and Hyprland `exec`/`exec-once` lines (in Lua configs, lines that start a program, key bindings aside) that are new since you last accepted. Files a package installed are left out. The first run records what is there; **Accept** marks new entries as yours |
 
 Only **bad** results count toward the bar badge and send a notification, so
 a deliberate choice such as Secure Boot off doesn't keep the icon lit.
@@ -234,7 +234,8 @@ credentials and crypto wallets. The Host tab checks:
   - every `.js`/`.cjs`/`.mjs` file for a run of 20 or more invisible Unicode
     variation selectors, the way GlassWorm hid its code. Emoji use them one
     at a time, so this doesn't fire on normal code. Each installed version is
-    scanned once.
+    scanned once. An extension too big to scan in a minute is named as not
+    fully scanned.
 - **Chromium, Brave, Chrome, Vivaldi, Edge:** extensions loaded unpacked or
   from the command line from outside the system and Omarchy folders.
 - **Firefox, LibreWolf, Zen, Floorp:** add-ons in your profile without a
@@ -341,11 +342,11 @@ script. For each AUR / foreign package this reads, locally:
   pikaur or aurutils cache; the cached copy can be newer than what is
   installed).
 
-It warns about a download piped into a shell, base64 decoding or `eval` of
+It warns about a download piped into a shell or script interpreter, base64 decoding or `eval` of
 a command's output, paste sites or Discord as download sources, downloads from
-a bare IP address, inline Python/Perl network code, and any download in a
-root install script. A download during the build, outside the checksummed
-sources, is a note. Nothing is sent to the AUR, so your package list stays on
+a bare IP address, inline Python/Perl network code, and any download, npm or
+pip install in a root install script. A download during the build, outside the
+checksummed sources, or an npm or pip package installed by name, is a note. Nothing is sent to the AUR, so your package list stays on
 your machine. It's a pattern check: it catches common tricks, not every one.
 
 ## Package file integrity (weekly, needs root once)
@@ -354,7 +355,8 @@ Checks every installed file against what its package recorded
 (`pacman -Qkk`): a changed program, library, PAM or boot file is a warning.
 Edited config files, `/var`, modification-time-only differences and the
 Java links `archlinux-java` switches are ignored. Permission changes and
-missing files are notes.
+missing files are notes. If pacman can't finish the check, the Host tab says
+nothing was checked.
 
 Reading every file needs root, so this runs as a weekly systemd timer, which
 you set up once:

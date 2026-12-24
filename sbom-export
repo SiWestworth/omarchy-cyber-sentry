@@ -82,7 +82,7 @@ printf '%s' "$pkgs" | "$SENTRY_BIN_JQ" -R -s \
       vulnerabilities: [ (($arch.advisories // [])[]? | objects | . + {confirmed: true}),
                          (($arch.unconfirmed // [])[]? | objects | . + {confirmed: false})
         | . as $a
-        | ([($a.packages // "") | tostring | split(" ")[] | split("=")[0] | select(length > 0) | $refByName[.] // empty]) as $refs
+        | ([($a.packages // "") | tostring | split(";")[] | split("=")[0] | select(length > 0) | $refByName[.] // empty]) as $refs
         | select($refs | length > 0)
         | {id: ($a.name // ""), source: {name: "Arch Linux Security Tracker", url: ("https://security.archlinux.org/" + ($a.name // ""))},
            ratings: [{severity: (($a.severity // "unknown") | ascii_downcase), method: "other"}],
